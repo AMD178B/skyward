@@ -61,25 +61,40 @@ pub struct Opened {
     pub checked: Option<Checked>,
 }
 
+fn read_only() -> bool {
+    Path::new("/skyward-data-readonly").exists()
+}
+
 /// Open the phone's data partition: unwrap the key it is encrypted with,
 /// give that to the storage hardware, check the filesystem where the
-/// phone's table asks for it, and mount it writable, as the phone mounts
-/// it. The names and contents of each user's own files stay encrypted
+/// phone's table asks for it in writable mode, then mount it. A read-only
+/// mount skips the check and disables journal replay. The names and contents of each user's own files stay encrypted
 /// until that user's key is let in as well. A partition that does not
 /// mount leaves no device behind.
-fn open(service: &KeyMint) -> Result<Opened> {
-    let (entries, mapped) = map(service)?;
+fn open(service: &KeyMint, read_only: bool) -> Result<Opened> {
+    let (entries, mapped) = map(service, read_only)?;
     let mounted = (|| -> Result<(Option<Checked>, String)> {
         // A phone that names the partition once per filesystem it might
         // hold mounts it with the entry of the one it holds.
         let holds = skyward_block::probe::filesystem(&mapped)?;
         let entry = entries.iter().find(|e| holds.as_ref() == Some(&e.filesystem)).unwrap_or(&entries[0]);
-        let checked = match entry.extras.iter().any(|e| e == "check") {
+        let checked = match !read_only && entry.extras.iter().any(|e| e == "check") {
             true => Some(skyward_block::fsck::check(&mapped, &entry.filesystem)?),
             false => None,
         };
         std::fs::create_dir_all(MOUNT).with_context(|| format!("make {MOUNT}"))?;
-        mount::mount(&mapped, Path::new(MOUNT), &entry.filesystem, &entry.options)?;
+        let mut options = entry.options.clone();
+        if read_only {
+            options.retain(|option| option != "rw" && option != "ro");
+            options.push("ro".into());
+            let no_replay = match entry.filesystem.as_str() {
+                "ext4" => "noload",
+                "f2fs" => "norecovery",
+                filesystem => anyhow::bail!("no read-only decryption mode for {filesystem}"),
+            };
+            options.push(no_replay.into());
+        }
+        mount::mount(&mapped, Path::new(MOUNT), &entry.filesystem, &options)?;
         Ok((checked, entry.filesystem.clone()))
     })();
     match mounted {
@@ -94,14 +109,14 @@ fn open(service: &KeyMint) -> Result<Opened> {
 /// Map the data partition decrypted, under the key the phone keeps for it,
 /// and give its table's entries, the first the one the key is found by,
 /// and the device the filesystem is read and written through.
-fn map(service: &KeyMint) -> Result<(Vec<Entry>, PathBuf)> {
+fn map(service: &KeyMint, read_only: bool) -> Result<(Vec<Entry>, PathBuf)> {
     let entries = skyward_block::fstab::read(MOUNT)?;
     let entry = entries.first().with_context(|| format!("the phone's own table says nothing about {MOUNT}"))?;
     let encryption = Encryption::of(entry)?;
     let device = skyward_block::fstab::device(entry)?;
     let key = storage_key(service, entry, &encryption)?;
     let sectors = skyward_block::size_bytes(&device)? / 512;
-    let mapped = dm::create(MAPPED, &[target(&device, sectors, &key, &encryption)], false)?;
+    let mapped = dm::create(MAPPED, &[target(&device, sectors, &key, &encryption)], read_only)?;
     Ok((entries, mapped))
 }
 
@@ -110,7 +125,8 @@ fn map(service: &KeyMint) -> Result<(Vec<Entry>, PathBuf)> {
 /// [`unmap`] takes it away again. The partition is to be closed.
 pub fn map_unmounted(service: &KeyMint) -> Result<PathBuf> {
     anyhow::ensure!(dm::status(MAPPED)?.is_none(), "the data partition is open");
-    map(service).map(|(_, mapped)| mapped)
+    anyhow::ensure!(!read_only(), "this Recovery allows read-only Data access");
+    map(service, false).map(|(_, mapped)| mapped)
 }
 
 /// Take away the mapping [`map_unmounted`] made.
@@ -168,9 +184,16 @@ pub struct Opening {
 /// sign in, and open the own files of every user who set no screen lock
 /// and, behind the owner's, of those whose credential the phone made up.
 pub fn open_without_credential(service: &KeyMint) -> Result<Opening> {
+    let read_only = read_only();
     let mounted = match mount::is_mount_point(Path::new(MOUNT))? {
-        true => None,
-        false => Some(open(service)?),
+        true => {
+            if read_only {
+                let readonly = mount::is_read_only(Path::new(MOUNT)).context("inspect the existing Data mount")?;
+                anyhow::ensure!(readonly, "Data is already mounted writable");
+            }
+            None
+        }
+        false => Some(open(service, read_only)?),
     };
     open_shared(service)?;
     let mut closed = Vec::new();

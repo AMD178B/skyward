@@ -3,50 +3,120 @@
 
 #[cfg(target_os = "android")]
 use crate::parcel::Parcel;
-#[cfg(target_os = "android")]
-use crate::status;
-use anyhow::{Context, Result};
+use crate::{parcel::{BINDER_TYPE_BINDER, BINDER_TYPE_HANDLE, Reader}, status};
+use anyhow::{Context, Result, bail, ensure};
 
 /// The directory every program registers with and looks things up in.
 const DIRECTORY: &str = "android.os.IServiceManager";
 
-/// What the directory numbers the methods it is asked by here. It numbers
-/// its methods in the order its interface declares them, and Android 16
-/// declared two lookups of its own ahead of the rest; the directory is the
-/// recovery's own program, so the version the recovery was built as says
-/// which numbering it keeps.
+/// The AOSP service manager has shipped three transaction tables, including
+/// across releases with the same SDK. Identify the running implementation by
+/// its responses to lookups before using any of the differing operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    Legacy,
+    WrappedCheck,
+    SplitCheck,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Methods {
-    /// Ask for a service without waiting for one that has not registered
-    /// yet.
     check_service: u32,
-    /// Register a service.
     add_service: u32,
-    /// List the names registered at the dump priorities given.
     list_services: u32,
-    /// Ask whether the phone says it has a service, whether or not it is
-    /// running.
     is_declared: u32,
 }
 
-/// The first version of Android whose directory declares the two lookups.
-const LOOKUPS_DECLARED: u32 = 36;
-
-/// How the directory of a recovery built as Android version `sdk` numbers
-/// its methods.
-fn methods_of(sdk: u32) -> Methods {
-    match sdk >= LOOKUPS_DECLARED {
-        true => Methods { check_service: 3, add_service: 5, list_services: 6, is_declared: 9 },
-        false => Methods { check_service: 2, add_service: 3, list_services: 4, is_declared: 7 },
+impl Protocol {
+    fn methods(self) -> Methods {
+        match self {
+            Self::Legacy => Methods { check_service: 2, add_service: 3, list_services: 4, is_declared: 7 },
+            Self::WrappedCheck => Methods { check_service: 3, add_service: 4, list_services: 5, is_declared: 8 },
+            Self::SplitCheck => Methods { check_service: 3, add_service: 5, list_services: 6, is_declared: 9 },
+        }
     }
 }
 
-/// The recovery's own version, which its property files give.
-const SDK: &str = "ro.build.version.sdk";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookupReply {
+    Binder(Option<u32>),
+    Service(Option<u32>),
+    Accessor,
+}
 
-fn methods() -> Result<Methods> {
-    let sdk = skyward_sys::prop(SDK).with_context(|| format!("the recovery says no {SDK}"))?;
-    Ok(methods_of(sdk.parse().with_context(|| format!("{SDK} is {sdk:?}"))?))
+fn flat_binder(word: i32) -> bool {
+    matches!(word as u32, BINDER_TYPE_BINDER | BINDER_TYPE_HANDLE)
+}
+
+fn read_binder(read: &mut Reader<'_>) -> Result<Option<u32>> {
+    let offset = read.here();
+    ensure!(flat_binder(read.i32()?), "expected a flat Binder object");
+    read.go(offset)?;
+    read.object()
+}
+
+fn read_lookup(bytes: &[u8]) -> Result<LookupReply> {
+    let mut read = Reader::new(bytes);
+    status::ok(&mut read)?;
+    let offset = read.here();
+    let first = read.i32()?;
+    let answer = if flat_binder(first) {
+        read.go(offset)?;
+        LookupReply::Binder(read_binder(&mut read)?)
+    } else {
+        ensure!(first == 1, "unrecognized service lookup reply");
+        match read.i32()? {
+            // AIDL union Service: the original binder arm, or the later
+            // ServiceWithMetadata parcelable at the same tag.
+            0 => {
+                let offset = read.here();
+                let first = read.i32()?;
+                read.go(offset)?;
+                if flat_binder(first) {
+                    LookupReply::Service(read_binder(&mut read)?)
+                } else {
+                    ensure!(first == 1, "missing ServiceWithMetadata parcelable");
+                    let end = read.structure()?;
+                    let handle = read_binder(&mut read)?;
+                    ensure!(read.here() <= end, "truncated ServiceWithMetadata");
+                    read.go(end)?;
+                    LookupReply::Service(handle)
+                }
+            }
+            // An accessor is not itself the requested service interface.
+            1 => {
+                read_binder(&mut read)?;
+                LookupReply::Accessor
+            }
+            tag => bail!("unrecognized Service union tag {tag}"),
+        }
+    };
+    ensure!(read.here() == bytes.len(), "unexpected data after service lookup reply");
+    Ok(answer)
+}
+
+fn detect(mut probe: impl FnMut(u32) -> Result<LookupReply>) -> Result<Protocol> {
+    // Transaction 2 is checkService or getService2. Only after a wrapped
+    // reply proves this isn't legacy is it safe to use transaction 3, which
+    // is addService on legacy and a lookup on the two wrapped tables.
+    match probe(2).context("probe service-manager transaction 2")? {
+        LookupReply::Binder(_) => Ok(Protocol::Legacy),
+        LookupReply::Service(_) | LookupReply::Accessor => {
+            match probe(3).context("probe service-manager transaction 3")? {
+                LookupReply::Binder(_) => Ok(Protocol::SplitCheck),
+                LookupReply::Service(_) | LookupReply::Accessor => Ok(Protocol::WrappedCheck),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn protocol(directory: &crate::driver::Handle<'_>) -> Result<Protocol> {
+    // AOSP's manager registers itself under this name before accepting
+    // requests. A null reply still identifies the wire format.
+    let mut call = Parcel::call(DIRECTORY);
+    call.string("manager");
+    detect(|code| read_lookup(directory.transact(code, &call)?.bytes()))
 }
 
 /// Every dump priority a service can register at, and the one a service
@@ -87,12 +157,16 @@ pub fn find<'a>(binder: &'a crate::driver::Binder, name: &str) -> Result<Option<
     let directory = binder.directory()?;
     let mut call = Parcel::call(DIRECTORY);
     call.string(name);
-    let reply = directory.transact(methods()?.check_service, &call).with_context(|| format!("look up {name}"))?;
-    let mut read = reply.read();
-    status::ok(&mut read).with_context(|| format!("look up {name}"))?;
-    match read.object().with_context(|| format!("read what the directory answered for {name}"))? {
-        Some(handle) => Ok(Some(crate::driver::Handle::hold(binder, handle)?)),
-        None => Ok(None),
+    let protocol = protocol(&directory)?;
+    let reply = directory.transact(protocol.methods().check_service, &call).with_context(|| format!("look up {name}"))?;
+    let answer = read_lookup(reply.bytes()).with_context(|| format!("read what the directory answered for {name}"))?;
+    match (protocol, answer) {
+        (Protocol::WrappedCheck, LookupReply::Service(handle))
+        | (Protocol::Legacy | Protocol::SplitCheck, LookupReply::Binder(handle)) => {
+            handle.map(|handle| crate::driver::Handle::hold(binder, handle)).transpose()
+        }
+        (_, LookupReply::Accessor) => bail!("{name} requires an RPC service accessor"),
+        _ => bail!("service-manager protocol changed while looking up {name}"),
     }
 }
 
@@ -108,7 +182,7 @@ pub fn add(binder: &crate::driver::Binder, name: &str, number: u64) -> Result<()
     call.object(number);
     call.bool(false);
     call.i32(DUMP_PRIORITY_DEFAULT);
-    let reply = directory.transact(methods()?.add_service, &call).with_context(|| format!("register {name}"))?;
+    let reply = directory.transact(protocol(&directory)?.methods().add_service, &call).with_context(|| format!("register {name}"))?;
     status::ok(&mut reply.read()).with_context(|| format!("register {name}"))
 }
 
@@ -119,7 +193,7 @@ pub fn names(binder: &crate::driver::Binder) -> Result<Vec<String>> {
     let directory = binder.directory()?;
     let mut call = Parcel::call(DIRECTORY);
     call.i32(DUMP_PRIORITY_ALL);
-    let reply = directory.transact(methods()?.list_services, &call).context("list what has registered")?;
+    let reply = directory.transact(protocol(&directory)?.methods().list_services, &call).context("list what has registered")?;
     let mut read = reply.read();
     status::ok(&mut read).context("list what has registered")?;
     let count = read.i32().context("read how many have registered")?;
@@ -151,7 +225,7 @@ pub fn declared(binder: &crate::driver::Binder, name: &str) -> Result<bool> {
     let directory = binder.directory()?;
     let mut call = Parcel::call(DIRECTORY);
     call.string(name);
-    let reply = directory.transact(methods()?.is_declared, &call).with_context(|| format!("ask whether {name} is described"))?;
+    let reply = directory.transact(protocol(&directory)?.methods().is_declared, &call).with_context(|| format!("ask whether {name} is described"))?;
     let mut read = reply.read();
     status::ok(&mut read).with_context(|| format!("ask whether {name} is described"))?;
     read.bool().with_context(|| format!("read whether {name} is described"))
@@ -160,16 +234,93 @@ pub fn declared(binder: &crate::driver::Binder, name: &str) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parcel::Parcel;
 
-    /// The positions of getService, checkService, addService, listServices,
-    /// registerForNotifications, unregisterForNotifications and isDeclared
-    /// in IServiceManager.aidl, and of the two lookups Android 16 put after
-    /// the first and the second of them.
+    fn object(reply: &mut Parcel, handle: Option<u32>) {
+        reply.i32(handle.map_or(BINDER_TYPE_BINDER, |_| BINDER_TYPE_HANDLE) as i32);
+        reply.i32(0);
+        reply.i64(handle.unwrap_or(0).into());
+        reply.i64(0);
+        reply.i32(0);
+    }
+
+    fn direct(handle: Option<u32>) -> Parcel {
+        let mut reply = status::went_through();
+        object(&mut reply, handle);
+        reply
+    }
+
+    fn wrapped(handle: Option<u32>, metadata: bool) -> Parcel {
+        let mut reply = status::went_through();
+        reply.i32(1); // Service parcelable is present.
+        reply.i32(0); // binder or serviceWithMetadata union tag.
+        if metadata {
+            reply.i32(1); // ServiceWithMetadata parcelable is present.
+            reply.i32(36); // size word, flat binder with stability, and bool.
+        }
+        object(&mut reply, handle);
+        if metadata {
+            reply.bool(false);
+        }
+        reply
+    }
+
     #[test]
-    fn the_directory_of_android_16_numbers_its_methods_two_and_four_further_on() {
-        assert_eq!(methods_of(33), Methods { check_service: 2, add_service: 3, list_services: 4, is_declared: 7 }, "the 13 Ultra's recovery");
-        assert_eq!(methods_of(35), methods_of(33));
-        assert_eq!(methods_of(36), Methods { check_service: 3, add_service: 5, list_services: 6, is_declared: 9 }, "the 17 Ultra's recovery");
-        assert_eq!(methods_of(37), methods_of(36));
+    fn legacy_stops_before_the_transaction_that_would_add_a_service() {
+        let protocol = detect(|code| {
+            assert_eq!(code, 2);
+            read_lookup(direct(Some(42)).bytes())
+        }).unwrap();
+        assert_eq!(protocol.methods(), Methods { check_service: 2, add_service: 3, list_services: 4, is_declared: 7 });
+    }
+
+    #[test]
+    fn wrapped_check_selects_the_intermediate_table() {
+        let mut asked = Vec::new();
+        let protocol = detect(|code| {
+            asked.push(code);
+            read_lookup(wrapped(Some(42), false).bytes())
+        }).unwrap();
+        assert_eq!(asked, [2, 3]);
+        assert_eq!(protocol.methods(), Methods { check_service: 3, add_service: 4, list_services: 5, is_declared: 8 });
+    }
+
+    #[test]
+    fn split_check_works_even_if_the_lookup_returns_null() {
+        let protocol = detect(|code| {
+            let reply = if code == 2 { wrapped(None, true) } else { direct(None) };
+            read_lookup(reply.bytes())
+        }).unwrap();
+        assert_eq!(protocol.methods(), Methods { check_service: 3, add_service: 5, list_services: 6, is_declared: 9 });
+    }
+
+    #[test]
+    fn wrapped_handle_and_absence_are_distinct() {
+        for metadata in [false, true] {
+            assert_eq!(read_lookup(wrapped(Some(42), metadata).bytes()).unwrap(), LookupReply::Service(Some(42)));
+            assert_eq!(read_lookup(wrapped(None, metadata).bytes()).unwrap(), LookupReply::Service(None));
+        }
+    }
+
+    #[test]
+    fn an_accessor_is_not_a_service_handle() {
+        let mut reply = status::went_through();
+        reply.i32(1);
+        reply.i32(1);
+        object(&mut reply, Some(42));
+        assert_eq!(read_lookup(reply.bytes()).unwrap(), LookupReply::Accessor);
+    }
+
+    #[test]
+    fn malformed_transport_does_not_select_a_fallback_table() {
+        let mut asked = Vec::new();
+        let result = detect(|code| {
+            asked.push(code);
+            read_lookup(&[0; 8])
+        });
+        assert!(result.is_err());
+        assert_eq!(asked, [2]);
+        let reply = wrapped(Some(42), true);
+        assert!(read_lookup(&reply.bytes()[..reply.bytes().len() - 1]).is_err());
     }
 }

@@ -15,7 +15,7 @@ use crate::ota::{self, Log, Status};
 use crate::package::{self, Build, Package, Phone, Update};
 use crate::script::{self, Bar, Request};
 use crate::signature::{self, Verdict};
-use crate::{Command, Event, Failure, Options, Outcome, Reflash, Refusal, Stage, ENGINE_LOG, SCRIPT_LOG};
+use crate::{Command, Event, Failure, Options, Outcome, Reflash, Refusal, Stage, SCRIPT_LOG};
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use skyward_sys::worker::{Teller, Worker};
 use skyward_sys::{kmsg, prop};
@@ -555,7 +555,7 @@ fn describe(package: &Package) -> String {
     }
 }
 
-fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Result<Done> {
+fn update_system<S>(ctx: &mut Context, _mount: &Mount<S>, update: &Update) -> Result<Done> {
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
     if let Err(refusal) = package::check(update, &phone(slot)?) {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
@@ -588,14 +588,25 @@ fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Res
     // update_engine mounts /metadata itself, as in the stock recovery, keeps
     // the update's state there, and unmounts it when done. The recovery
     // reads the state from it read-only again afterwards.
+    let disk_logs = skyward_sys::pause_disk_logs();
     let metadata = Path::new(METADATA);
-    if skyward_block::mount::is_mount_point(metadata)? {
-        skyward_block::mount::umount(metadata)?;
+    let code = (|| {
+        if skyward_block::mount::is_mount_point(metadata)? {
+            skyward_block::mount::umount(metadata)?;
+        }
+        let _ = kmsg("install: /metadata released to update_engine");
+        apply(ctx, update)
+    })();
+    match remount_metadata() {
+        Ok(()) => {
+            let _ = kmsg(&format!("install: /metadata available; OTA result: {code:?}"));
+            crate::save_run_logs_best_effort();
+        }
+        Err(e) => {
+            let _ = kmsg(&format!("install: /metadata not mounted again; logs retained in RAM: {e:#}"));
+        }
     }
-    let code = apply(ctx, mount, update);
-    if let Err(e) = remount_metadata() {
-        let _ = kmsg(&format!("install: /metadata not mounted again: {e:#}"));
-    }
+    drop(disk_logs);
     Ok(match code? {
         0 => {
             if let Some(kept) = &kept {
@@ -682,7 +693,7 @@ enum Line {
 
 /// Run update_engine on the package, telling the screen how far it is,
 /// and give its exit code.
-fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
+fn apply(ctx: &Context, update: &Update) -> Result<i32> {
     let (status_read, status_write) = pipe()?;
     let status_fd = status_write.as_raw_fd();
     let mut command = std::process::Command::new(ota::PROGRAM);
@@ -700,10 +711,10 @@ fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
             Ok(())
         });
     }
+    let mut log = crate::logs::new_engine_log()?;
     let mut child = command.spawn().with_context(|| format!("start {}", ota::PROGRAM))?;
     drop(status_write);
     let stderr = child.stderr.take().expect("stderr is piped");
-    let mut log = File::create(ENGINE_LOG).with_context(|| format!("create {ENGINE_LOG}"))?;
 
     let (tx, rx) = mpsc::channel();
     let status_tx = tx.clone();
@@ -724,8 +735,8 @@ fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
         })
     });
 
-    let total = update.payload_size;
-    let mut stage = Stage::Writing { done: 0, total };
+    let mut applied = 0u8;
+    let mut stage = Stage::Writing { done: 0, total: 100 };
     ctx.send(Event::Progress(stage.clone()));
     let mut told = Instant::now();
     let (mut partitions, mut verifying, mut finishing, mut error) = (0, None, false, None);
@@ -734,6 +745,7 @@ fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
             Ok(Line::Status(Status::Step(step))) => finishing = step == 2,
             Ok(Line::Status(Status::Error(code))) => error = Some(code),
             Ok(Line::Log(Log::Partition(_))) => partitions += 1,
+            Ok(Line::Log(Log::Applying(percent))) => applied = applied.max(percent),
             Ok(Line::Log(Log::Overwriting)) => ctx.send(Event::Overwriting),
             Ok(Line::Log(Log::Hashing { index, partition })) => verifying = Some((index, partition)),
             Err(RecvTimeoutError::Timeout) => {}
@@ -745,7 +757,7 @@ fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
         } else if let Some((index, partition)) = &verifying {
             Stage::Verifying { index: *index, count: partitions.max(index + 1), partition: partition.clone() }
         } else {
-            Stage::Writing { done: mount.served().saturating_sub(update.payload_offset).min(total), total }
+            Stage::Writing { done: u64::from(applied), total: 100 }
         };
         let moved_on = std::mem::discriminant(&now) != std::mem::discriminant(&stage);
         if now != stage && (moved_on || told.elapsed() >= PROGRESS_EVERY) {

@@ -44,6 +44,16 @@ const WAITING_CALLERS: libc::c_int = 1 << 30;
 /// The variable a program's loader reads the folders of its libraries
 /// from.
 const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
+const MARBLE_LINKER: &str = "/apex/com.android.runtime/bin/linker64";
+const MARBLE_KEYMINT: &str = "/vendor/bin/hw/android.hardware.security.keymint-service-qti";
+const MARBLE_CXX: &str = "/mnt/system/system/lib64/libc++.so";
+
+fn uses_marble_linker(path: &str) -> bool {
+    matches!(path,
+        MARBLE_KEYMINT | "/vendor/bin/ssgtzd" |
+        "/vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti")
+        && Path::new("/skyward-data-readonly").exists()
+}
 
 /// Keep each program running, one thread per program: start it, and start
 /// it again whenever it exits. They are started in the order they are
@@ -390,9 +400,24 @@ fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
 /// as `who`. Where init sets it folders of libraries of its own, they are
 /// searched after those it is given here.
 fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, OwnedFd)]) -> Command {
-    let mut cmd = Command::new(&s.path);
+    let marble = uses_marble_linker(&s.path);
+    let mut cmd = if marble {
+        let mut loader = Command::new(MARBLE_LINKER);
+        loader.arg(&s.path);
+        loader
+    } else {
+        Command::new(&s.path)
+    };
     cmd.args(&s.args).current_dir("/").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut libraries = s.libraries.clone();
+    if marble {
+        libraries.retain(|path| path != "/system/lib64");
+        libraries.insert(0, "/apex/com.android.runtime/lib64/bionic".to_string());
+        libraries.push("/mnt/system/system/lib64".to_string());
+        if let Ok(kmsg) = fs::OpenOptions::new().write(true).open("/dev/kmsg") {
+            cmd.stderr(Stdio::from(kmsg));
+        }
+    }
     for (name, value) in &given.environment {
         match name == LIBRARY_PATH {
             true => libraries.push(value.clone()),
@@ -401,8 +426,17 @@ fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, Own
             }
         }
     }
-    if !libraries.is_empty() {
-        cmd.env(LIBRARY_PATH, libraries.join(":"));
+    if marble && s.path.starts_with("/vendor/bin/hw/") {
+        // The packed vendor namespace keeps VNDK and system ABI libraries
+        // separate, as they are in the installed system.
+        cmd.env_remove(LIBRARY_PATH).env_remove("LD_PRELOAD");
+    } else {
+        if !libraries.is_empty() {
+            cmd.env(LIBRARY_PATH, libraries.join(":"));
+        }
+        if marble {
+            cmd.env("LD_PRELOAD", MARBLE_CXX);
+        }
     }
     for (variable, socket) in handed {
         cmd.env(variable, socket.as_raw_fd().to_string());
@@ -434,16 +468,30 @@ pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
     let mut files = BTreeSet::new();
     // A program run once has ended, and one between restarts has nothing in
     // memory to keep either.
-    for s in services.iter().filter(|s| !s.oneshot) {
-        let Some(pid) = running(&s.path) else { continue };
-        let process = Process::new(pid as i32).with_context(|| format!("open process {pid}"))?;
-        for map in process.maps().with_context(|| format!("read the mappings of {}", s.path))? {
+    let mut running: Vec<_> = services.iter().filter(|s| !s.oneshot)
+        .filter_map(|s| running(&s.path).map(|pid| (s.path.as_str(), pid)))
+        .collect();
+    // Marble starts these through init in their proper SELinux domains.
+    // They are not in the recovery's list of supervised vendor services.
+    if Path::new("/skyward-platform-binder").exists() {
+        for service in ["servicemanager", "hwservicemanager"] {
+            if let Some(pid) = skyward_sys::prop(&format!("init.svc_debug_pid.{service}"))
+                .and_then(|pid| pid.parse::<u32>().ok())
+                .filter(|&pid| pid > 1)
+            {
+                running.push((service, pid));
+            }
+        }
+    }
+    for (name, pid) in running {
+        let process = Process::new(pid as i32).with_context(|| format!("open {name}, pid {pid}"))?;
+        for map in process.maps().with_context(|| format!("read the mappings of {name}"))? {
             if let MMapPath::Path(p) = map.pathname {
                 files.insert(p);
             }
         }
-        for fd in process.fd().with_context(|| format!("read the files {} has open", s.path))? {
-            if let FDTarget::Path(p) = fd.with_context(|| format!("read a file {} has open", s.path))?.target {
+        for fd in process.fd().with_context(|| format!("read the files {name} has open"))? {
+            if let FDTarget::Path(p) = fd.with_context(|| format!("read a file {name} has open"))?.target {
                 files.insert(p);
             }
         }
@@ -515,7 +563,18 @@ pub fn reachable() -> bool {
 pub fn running(path: &str) -> Option<u32> {
     fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
         let pid: u32 = e.file_name().to_str()?.parse().ok()?;
-        (fs::read_link(e.path().join("exe")).ok()? == Path::new(path)).then_some(pid)
+        let directory = e.path();
+        let executable = fs::read_link(directory.join("exe")).ok()?;
+        if executable == Path::new(path) {
+            return Some(pid);
+        }
+        if executable != Path::new(MARBLE_LINKER) || !uses_marble_linker(path) {
+            return None;
+        }
+        let argv = fs::read(directory.join("cmdline")).ok()?;
+        let mut parts = argv.split(|byte| *byte == 0);
+        let first = parts.next()?;
+        (first == path.as_bytes() || (first == MARBLE_LINKER.as_bytes() && parts.next()? == path.as_bytes())).then_some(pid)
     })
 }
 

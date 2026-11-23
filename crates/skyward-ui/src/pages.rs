@@ -573,6 +573,9 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
     if let Some(r) = &i.android {
         facts.push(Fact { title: l.pick(ANDROID_VERSION), value: r.clone(), link: false });
     }
+    if i.codename == "marble" {
+        facts.push(Fact { title: l.pick(["本版适配", "本版移植", "Port contributor"]), value: std::hint::black_box("ZeroArch").into(), link: false });
+    }
     let summary = widgets::facts(c, t, f, m.dp(490.7), &facts, &tone);
     out.push(Hit { rect: summary.rows[1], action: Action::Open(Screen::Specs) });
 
@@ -3503,7 +3506,7 @@ pub fn logs(cx: &Ctx) -> Frame {
     });
     let places = widgets::list(&mut c, t, f, y, &[
         Row::new(l.pick(["临时文件夹", "暫存資料夾", "Temporary folder"]))
-            .subtitle(l.pick(["/skyward/run/logs，可通过 adb pull 导出到电脑", "/skyward/run/logs，可透過 adb pull 匯出到電腦", "/skyward/run/logs, which adb pull copies to a computer"]))
+            .subtitle(l.pick(["/metadata/ota/skyward/run/logs，可通过 adb pull 导出到电脑", "/metadata/ota/skyward/run/logs，可透過 adb pull 匯出到電腦", "/metadata/ota/skyward/run/logs, which adb pull copies to a computer"]))
             .trail(Trail::Check(s.logs_to == 0)),
         Row::new(place_name(l, Place::Storage)).subtitle(storage).trail(Trail::Check(s.logs_to == 1)),
     ]);

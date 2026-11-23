@@ -328,6 +328,15 @@ impl App {
     /// goes down first waits [`CHORD_MS`] for the other, or until it is let
     /// go, and then does what it does alone, as pressed when it went down.
     pub fn key(&mut self, key: Key, now: u64) -> Vec<Effect> {
+        // A running install script can read evdev itself for its menu.
+        // Leave its keys to it while keeping its output visible.
+        if matches!(self.state.install, Install::Scripting { running: true, .. }) && key != Key::Back {
+            if !self.display_on {
+                self.wake(now);
+            }
+            self.dismiss_charging(now);
+            return Vec::new();
+        }
         // Any button stops a gliding page, and brings a sliding one to rest.
         self.fling = None;
         self.end_turn();

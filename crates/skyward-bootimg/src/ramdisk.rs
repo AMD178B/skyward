@@ -146,6 +146,15 @@ impl Ramdisk {
         }
     }
 
+    /// Ensure a root-owned directory exists in the ramdisk.
+    pub fn mkdir(&mut self, name: &str) -> Result<()> {
+        match self.find(name) {
+            Some(entry) if entry.is_dir() => Ok(()),
+            Some(_) => bail!("{name} is in the ramdisk and is not a directory"),
+            None => self.insert(name, S_IFDIR | 0o755, Vec::new()),
+        }
+    }
+
     /// Add a root-owned regular file, creating missing parent directories.
     pub fn add(&mut self, name: &str, mode: u32, data: Vec<u8>) -> Result<()> {
         self.insert(name, S_IFREG | mode, data)

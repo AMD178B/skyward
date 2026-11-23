@@ -1,0 +1,225 @@
+# Redmi Note 12 Turbo / POCO F5 (marble). See docs/marble-recovery.md.
+
+[device]
+codename = "marble"
+brand = "Redmi"
+model = "23049RAD8C"
+ab = true
+soc = { hans = "第一代骁龙®7+移动平台", hant = "Snapdragon® 7+ Gen 2 行動平台", en = "Snapdragon® 7+ Gen 2 Mobile Platform" }
+os_version_prop = "ro.mi.os.version.incremental"
+
+[display]
+width = 1080
+height = 2400
+density = 440
+diagonal = 6.67
+
+[modules]
+# The kernel checks each module's vermagic and symbol CRCs on insertion.
+kernel_series = "6.6"
+sources = ["vendor_dlkm", "vendor", "system_dlkm"]
+# Skyward's load() only orders hard dependencies from modules.dep. The
+# explicit list also supplies the soft dependencies a recovery needs: the
+# eUSB2 repeater and PHY must come up before the dwc3 controller, and the
+# panel event notifier chain must exist before the touch driver binds.
+load = [
+    "msm_dma_iommu_mapping",
+    "spmi-pmic-arb",
+    # The PMIC creates the GPIO provider for Volume Up and the PON parent
+    # for the Power and Volume Down input devices.
+    "qcom-spmi-pmic",
+    "pinctrl-spmi-gpio",
+    "qcom-pon",
+    "pm8941-pwrkey",
+    # Xiaomi's BootControl HAL discovers the UFS boot LUN through scsi_generic.
+    "sg",
+    "msm_ext_display",
+    "qcom_hwspinlock",
+    "smem",
+    "qcom_smd",
+    "debug_symbol",
+    "gh_msgq",
+    "gh_dbl",
+    "gh_arm_drv",
+    "gh_rm_drv",
+    "minidump",
+    "qcom_ipc_logging",
+    "qcom_glink",
+    "qcom_glink_smem",
+    "rproc_qcom_common",
+    "qmi_helpers",
+    "qcom_pdr_msg",
+    "pdr_interface",
+    "qti_pmic_glink",
+    "altmode-glink",
+    "qcom-scm",
+    "secure_buffer",
+    "mem_buf_dev",
+    "smcinvoke_dlkm",
+    # qseecomd waits for /dev/qseecom before starting the key services.
+    "qseecom_dlkm",
+    "hdcp_qseecom_dlkm",
+    "drm_display_helper",
+    "ucsi_qti_glink",
+    "qti-regmap-debugfs",
+    "fsa4480-i2c",
+    "mdt_loader",
+    "gunyah_loader",
+    "gh_irq_lend",
+    "gh_mem_notifier",
+    "phy-generic",
+    "phy-msm-snps-hs",
+    "phy-msm-ssusb-qmp",
+    "eud",
+    # The eUSB2 PHY and its I2C repeater need these clocks and regulators.
+    "gcc-waipio",
+    "clk-rpmh",
+    "rpmh-regulator",
+    # The eUSB2 repeater is an I2C client; its driver does not pull in the bus.
+    "i2c-msm-geni",
+    "repeater",
+    "repeater-i2c-eusb2",
+    "phy-msm-snps-eusb2",
+    "redriver",
+    "debug-regulator",
+    "proxy-consumer",
+    "gdsc-regulator",
+    "clk-qcom",
+    "dwc3-msm",
+    "panel_event_notifier",
+    "llcc-qcom",
+    "msm-mmrm",
+    "cmd-db",
+    "qcom_rpmh",
+    "qcom-pdc",
+    "pinctrl-msm",
+    "qcom_iommu_util",
+    "msm_drm",
+    # The touchscreen hangs off SPI4, but its driver does not list the SPI
+    # controller as a module it needs: a bus is not a symbol dependency, so
+    # modules.dep never names spi-msm-geni for goodix_ts. Without the
+    # controller the driver loads and probes nothing, and the recovery has no
+    # touchscreen at all — which is what happened before this line was added.
+    #
+    # The SPI controller's DMA engine (msm_gpi) is also not listed as a
+    # dependency of spi-msm-geni: it is only pulled in by i2c-msm-geni, which
+    # a recovery that touches nothing over I2C never loads. Without it the
+    # controller registers its bus but every transfer fails with
+    # "Failed to get tx DMA ch 0", and goodix_ts_probe dies at power-on.
+    "msm_gpi",
+    #
+    # The rest follow the order the installed system loads them in
+    # (vendor_dlkm's modules.load): spi-msm-geni, then xiaomi_touch, then qts,
+    # then goodix_ts and goodix_tee.
+    "spi-msm-geni",
+    "xiaomi_touch",
+    "qts",
+    "goodix_ts",
+    "goodix_tee",
+]
+
+# The touchscreen needs nothing written to it: marble's goodix_ts reports
+# positions itself, as its "report: id, x, y, w" line shows, and its raw mode
+# is a factory-test feature rather than the way the panel talks. Xiaomi's
+# touch layer (xiaomi_touch.ko) does not even have the
+# enable_touch_raw file that phones with Synaptics controllers use, so a
+# write there fails with ENOENT and changes nothing about the panel.
+#
+# [touch] is left out on purpose. Skyward treats a named write as required,
+# and naming one this phone does not have would fail the touchscreen's
+# setup on a recovery that otherwise reads touches correctly.
+
+# The WLAN chip's firmware and the secure world's apps are on the modem
+# partition, which the stock system mounts at /vendor/firmware_mnt and a
+# recovery leaves unmounted.
+[firmware]
+partition = "modem"
+
+# The persist partition holds the secure world's own files, the key
+# service's anti-rollback state and the WLAN MAC address. The stock system
+# mounts it at /mnt/vendor/persist; a recovery does not.
+[partitions]
+mounted = ["persist"]
+
+# The security services a recovery needs to decrypt the data partition.
+# Without them the binder call to keymint gets no answer and the data
+# partition stays closed. They run as the system user, as init runs them,
+# and the libraries are where the vendor build keeps them.
+[[services]]
+path = "/vendor/bin/hw/android.hardware.security.keymint-service-qti"
+libraries = ["/vendor/lib64", "/system/lib64"]
+ready_service = "android.hardware.security.keymint.IKeyMintDevice/default"
+user = "system"
+
+[[services]]
+path = "/vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti"
+libraries = ["/vendor/lib64", "/system/lib64"]
+ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
+user = "system"
+
+# WLAN: Qualcomm's QCA6490 on PCIe, driven by qca_cld3_qca6490 over cnss2.
+# Once fs_ready is written cnss2 powers the chip and loads its firmware
+# from the modem partition, and wlan0 appears.
+[wlan]
+modules = ["rfkill", "cnss2", "cnss_prealloc", "cnss_utils", "cnss_plat_ipc_qmi_svc", "cnss_nl", "qca_cld3_qca6490"]
+writes = [{ path = "/sys/kernel/cnss/fs_ready", value = "1" }]
+interface = "wlan0"
+supplicant = "/vendor/bin/hw/wpa_supplicant"
+libraries = ["/system/lib64", "/vendor/lib64"]
+service = "android.hardware.wifi.supplicant.ISupplicant/default"
+probe = "http://connect.rom.miui.com/generate_204"
+
+# The update server the stock updater of the Chinese system asks.
+[update]
+server = "https://update.miui.com/updates/miotaV3.php"
+
+# The stock build this recovery is made on top of: the Chinese system's
+# OS3.0.5.0.VMRCNXM, whose recovery partition is the one on this phone.
+#
+# `package` is deliberately absent. The packer only needs it for `stock --out`,
+# which downloads the build's full update package and checks the recovery
+# partition against `recovery` below. No such URL has been confirmed for this
+# build: a URL guessed from the naming pattern returns 404 (NoSuchKey) from the
+# download server. Leave it out rather than record an address that does not
+# resolve; `recovery` stays, since it is the measured digest of the stock image
+# in ../stock/recovery.img, which is what this recovery was built on.
+[stock]
+version = "OS3.0.5.0.VMRCNXM"
+recovery = "707cc936e55169fcfc208b4faa92bea27310067b1cfebd6d8965ba2ffe400303"
+
+# qcom-hv-haptics drives the LRA through the PM8350B HV haptics block: on
+# this phone aw8697_haptic loads but never binds, and qcom-hv-haptics is the
+# driver that registers the input device. It measures the motor's resonant
+# frequency as it starts and exposes it as a class attribute of the
+# "haptics" class, in Hz.
+[haptics]
+resonance = "/sys/class/haptics/lra_frequency_hz"
+strength = { lightest = 0.25, strongest = 0.75 }
+
+# What a backup of the baseband and EFS takes, and what of /data a backup
+# leaves out because the secure world keeps it in step with itself.
+[backup]
+efs = ["modemst1", "modemst2", "fsg", "fsc", "persist"]
+data_skipped = [
+    "vendor/tzstorage",
+    "vendor/qtee",
+    "vendor/mitee",
+    "vendor/goodix",
+    "vendor/fingerprint",
+    "vendor/fpdata",
+    "vendor/misc/mi_fp",
+]
+
+# Where the phone's own programs keep logs in /data.
+[wipe]
+logs = [
+    "/data/miuilog",
+    "/data/vendor/diag",
+    "/data/vendor/bsplog",
+    "/data/vendor/log",
+    "/data/vendor/ramdump",
+    "/data/vendor/ramdump_ssr",
+    "/data/vendor/ssrdump",
+    "/data/vendor/tombstones",
+    "/data/vendor/wlan_logs",
+]

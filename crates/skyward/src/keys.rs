@@ -102,7 +102,17 @@ pub fn serves_elements(steps: &[Step]) -> bool {
 pub fn start(steps: &[Step]) -> Result<()> {
     for step in steps {
         match step {
-            Step::Start(program) => crate::services::start(std::slice::from_ref(program.as_ref()), None)?,
+            Step::Start(program) => {
+                // Marble has already started this exact hardware directory
+                // through init. A second instance cannot own hwbinder.
+                if program.service.path == "/mnt/system_ext/bin/hwservicemanager"
+                    && skyward_sys::prop("init.svc.hwservicemanager").as_deref() == Some("running")
+                    && skyward_sys::prop("hwservicemanager.ready").as_deref() == Some("true")
+                {
+                    continue;
+                }
+                crate::services::start(std::slice::from_ref(program.as_ref()), None)?;
+            }
             Step::ServeElements => {
                 let readers = skyward_omapi::start()?;
                 skyward_sys::kmsg(&format!("{} is served, with a reader for each of {} secure elements: {}", skyward_omapi::SERVICE, readers.len(), readers.join(", ")))?;

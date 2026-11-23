@@ -57,6 +57,7 @@ pub trait Decryptor {
 pub struct StoredKey {
     encrypted: Vec<u8>,
     key_blob: Option<Vec<u8>>,
+    legacy_hardware_only: bool,
     /// The hash of the blob whose erasure makes the key unrecoverable.
     /// Directories written without one hash nothing.
     secdiscardable_hash: Vec<u8>,
@@ -69,18 +70,34 @@ impl StoredKey {
         if version.trim() != VERSION {
             bail!("{} is written in layout {}, Skyward reads layout {VERSION}", dir.display(), version.trim());
         }
-        if dir.join(FN_STRETCHING).exists() {
-            bail!("{} was written by an Android too old for Skyward to read", dir.display());
-        }
-        let secdiscardable_hash = match dir.join(FN_SECDISCARDABLE).exists() {
-            true => hash_with_prefix(SECDISCARDABLE_PREFIX, &read(FN_SECDISCARDABLE)?),
-            false => Vec::new(),
+        let descriptor = dir.join(FN_STRETCHING);
+        let stretching = match fs::read(&descriptor) {
+            Ok(value) => Some(value),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).with_context(|| format!("read {}", descriptor.display())),
         };
         let key_blob = match dir.join(FN_KEY_BLOB).exists() {
             true => Some(read(FN_KEY_BLOB)?),
             false => None,
         };
-        Ok(StoredKey { encrypted: read(FN_ENCRYPTED_KEY)?, key_blob, secdiscardable_hash })
+        // Old vold leaves the application ID unchanged for both supported
+        // modes: nopassword binds only the directory hash to KeyMint, while
+        // none appends the credential-derived secret for software wrapping.
+        let legacy_hardware_only = match (stretching.as_deref(), key_blob.is_some()) {
+            (None, _) | (Some(b"none"), false) => false,
+            (Some(b"nopassword"), true) => true,
+            (Some(b"nopassword"), false) => bail!("{}: vold nopassword stretching requires a keymaster blob", dir.display()),
+            (Some(b"none"), true) => bail!("{}: vold none stretching has an unexpected keymaster blob", dir.display()),
+            (Some(value), _) if value.starts_with(b"scrypt ") => {
+                bail!("{}: unsupported vold stretching: legacy scrypt requires a Keymaster authentication path", dir.display());
+            }
+            (Some(_), _) => bail!("{}: unsupported vold stretching descriptor", dir.display()),
+        };
+        let secdiscardable_hash = match dir.join(FN_SECDISCARDABLE).exists() {
+            true => hash_with_prefix(SECDISCARDABLE_PREFIX, &read(FN_SECDISCARDABLE)?),
+            false => Vec::new(),
+        };
+        Ok(StoredKey { encrypted: read(FN_ENCRYPTED_KEY)?, key_blob, legacy_hardware_only, secdiscardable_hash })
     }
 
     /// What the wrapping is bound to: the directory's own hash and whatever
@@ -112,6 +129,9 @@ impl StoredKey {
                     .as_ref()
                     .context("this key is wrapped by a secret, and none was given")?;
                 service.gcm_decrypt(blob, &self.app_id(&[]), nonce, body)
+            }
+            Unwrap::Secret(_) if self.legacy_hardware_only => {
+                bail!("vold nopassword wrapping requires the hardware key service");
             }
             Unwrap::Secret(secret) => decrypt_with_secret(&self.app_id(secret), nonce, body),
         }
@@ -173,6 +193,7 @@ mod tests {
         StoredKey {
             encrypted,
             key_blob: None,
+            legacy_hardware_only: false,
             secdiscardable_hash: hash_with_prefix(SECDISCARDABLE_PREFIX, secdiscardable),
         }
     }
@@ -222,12 +243,74 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_in_an_older_layout_is_refused() {
+    fn legacy_nopassword_preserves_the_hardware_binding() {
+        struct LegacyService;
+
+        impl Decryptor for LegacyService {
+            fn gcm_decrypt(&self, blob: &[u8], app_id: &[u8], nonce: &[u8], body: &[u8]) -> Result<Vec<u8>> {
+                assert_eq!(blob, b"vold keymaster blob");
+                assert_eq!(app_id, hash_with_prefix(SECDISCARDABLE_PREFIX, b"metadata secdiscardable"));
+                assert_eq!(nonce, [0x19; NONCE_BYTES]);
+                assert_eq!(body, [0x19; TAG_BYTES + KEY_BYTES]);
+                Ok(vec![0x42; KEY_BYTES])
+            }
+        }
+
+        let dir = tempdir("legacy-metadata");
+        fs::write(dir.join(FN_VERSION), "1").unwrap();
+        fs::write(dir.join(FN_STRETCHING), b"nopassword").unwrap();
+        fs::write(dir.join(FN_SECDISCARDABLE), b"metadata secdiscardable").unwrap();
+        fs::write(dir.join(FN_KEY_BLOB), b"vold keymaster blob").unwrap();
+        fs::write(dir.join(FN_ENCRYPTED_KEY), [0x19; NONCE_BYTES + TAG_BYTES + KEY_BYTES]).unwrap();
+
+        let key = StoredKey::load(&dir).unwrap();
+        assert_eq!(key.unwrap(Unwrap::Hardware(&LegacyService)).unwrap(), [0x42; KEY_BYTES]);
+        let error = key.unwrap(Unwrap::<NoService>::Secret(b"user credential")).unwrap_err();
+        assert!(error.to_string().contains("hardware"), "{error}");
+        assert_eq!(fs::read(dir.join(FN_STRETCHING)).unwrap(), b"nopassword");
+    }
+
+    #[test]
+    fn legacy_none_uses_the_existing_credential_secret() {
+        let dir = tempdir("legacy-user-secret");
+        let key = [0x23; KEY_BYTES];
+        fs::write(dir.join(FN_VERSION), "1").unwrap();
+        fs::write(dir.join(FN_ENCRYPTED_KEY), wrap(b"credential secret", &[4; NONCE_BYTES], &key)).unwrap();
+
+        // The old descriptor and the current layout must decrypt identically.
+        for descriptor in [None, Some(b"none".as_slice())] {
+            if let Some(descriptor) = descriptor {
+                fs::write(dir.join(FN_STRETCHING), descriptor).unwrap();
+            }
+            let stored = StoredKey::load(&dir).unwrap();
+            assert_eq!(stored.unwrap(Unwrap::<NoService>::Secret(b"credential secret")).unwrap(), key);
+            assert!(stored.unwrap(Unwrap::<NoService>::Secret(b"wrong")).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_descriptors_reject_invalid_content_and_wrapping() {
+        let dir = tempdir("legacy-invalid");
+        fs::write(dir.join(FN_VERSION), "1").unwrap();
+        fs::write(dir.join(FN_ENCRYPTED_KEY), [0u8; 64]).unwrap();
+        for descriptor in [b"".as_slice(), b"other", b"none\0", &[0xff]] {
+            fs::write(dir.join(FN_STRETCHING), descriptor).unwrap();
+            assert!(refusal(&dir).contains("unsupported vold stretching"), "{}", refusal(&dir));
+        }
+        fs::write(dir.join(FN_STRETCHING), b"nopassword").unwrap();
+        assert!(refusal(&dir).contains("requires a keymaster blob"), "{}", refusal(&dir));
+        fs::write(dir.join(FN_KEY_BLOB), b"vold keymaster blob").unwrap();
+        fs::write(dir.join(FN_STRETCHING), b"none").unwrap();
+        assert!(refusal(&dir).contains("unexpected keymaster blob"), "{}", refusal(&dir));
+    }
+
+    #[test]
+    fn unsupported_scrypt_and_layout_versions_are_refused() {
         let dir = tempdir("older-layout");
         fs::write(dir.join(FN_VERSION), "1").unwrap();
         fs::write(dir.join(FN_ENCRYPTED_KEY), [0u8; 64]).unwrap();
-        fs::write(dir.join(FN_STRETCHING), "scrypt 15 8 1").unwrap();
-        assert!(refusal(&dir).contains("too old"), "{}", refusal(&dir));
+        fs::write(dir.join(FN_STRETCHING), "scrypt 15:3:1").unwrap();
+        assert!(refusal(&dir).contains("legacy scrypt requires a Keymaster authentication path"), "{}", refusal(&dir));
         fs::remove_file(dir.join(FN_STRETCHING)).unwrap();
         fs::write(dir.join(FN_VERSION), "2").unwrap();
         assert!(refusal(&dir).contains("layout 2"), "{}", refusal(&dir));

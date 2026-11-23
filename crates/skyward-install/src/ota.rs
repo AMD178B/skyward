@@ -41,6 +41,8 @@ pub fn status(line: &str) -> Option<Status> {
 pub enum Log {
     /// A partition the payload writes, listed once before writing starts.
     Partition(String),
+    /// Progress reported by update_engine while applying the payload.
+    Applying(u8),
     /// Super has no room for snapshots, so it writes over the partitions
     /// of the slot the phone runs from.
     Overwriting,
@@ -55,6 +57,12 @@ pub fn log(line: &str) -> Option<Log> {
     }
     if line.contains("Will overwrite existing partitions.") {
         return Some(Log::Overwriting);
+    }
+    if let Some((operations, progress)) = line.rsplit_once(", overall progress ")
+        && operations.contains(" operations (")
+    {
+        let percent = progress.trim().strip_suffix('%')?.parse::<u8>().ok()?;
+        return (percent <= 100).then_some(Log::Applying(percent));
     }
     let rest = after(line, "Hashing partition ")?;
     let (index, rest) = rest.split_once(" (")?;
@@ -159,6 +167,16 @@ mod tests {
         );
         assert_eq!(log("[INFO:delta_performer.cc(267)] PartitionInfo old odm sha256: 00 size: 4"), None);
         assert_eq!(log("[INFO:delta_performer.cc(108)] Completed 10/400 operations (2%)"), None);
+    }
+
+    #[test]
+    fn progress_comes_from_the_engine_instead_of_the_zip_read_offset() {
+        let line = "[INFO:delta_performer.cc(115)] Completed 2367/4280 operations (55%), 3764371456/6426820150 bytes downloaded (58%), overall progress 56%";
+        assert_eq!(log(line), Some(Log::Applying(56)));
+        let complete = line.replace("progress 56%", "progress 100%");
+        assert_eq!(log(&complete), Some(Log::Applying(100)));
+        assert_eq!(log(&line.replace("progress 56%", "progress 255%")), None);
+        assert_eq!(log("[INFO] zip reader reached 100%"), None);
     }
 
     #[test]

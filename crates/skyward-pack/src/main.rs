@@ -68,6 +68,14 @@ enum Cmd {
         /// The monospaced typeface's licence, which goes with it.
         #[arg(long)]
         mono_license: PathBuf,
+        /// Keep the recovery's own log on the metadata partition as well, so
+        /// that what it said before it stopped responding can be read out
+        /// from the booted system. Diagnostic builds only.
+        #[arg(long)]
+        diag: bool,
+        /// Marble's staged Fastbootd drivers, dependencies and load list.
+        #[arg(long)]
+        marble_fastboot_modules: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -125,7 +133,7 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, diag, marble_fastboot_modules, out } => {
             let size = partition_size(&stock)?;
             let mut img = BootImage::read(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
@@ -135,7 +143,16 @@ fn main() -> Result<()> {
                 anyhow::bail!("{} holds {}, which is not a stock recovery", stock.display(), e.name);
             }
             let read = |p: &PathBuf| std::fs::read(p).with_context(|| format!("read {}", p.display()));
-            skyward_config::DeviceConfig::load(&config)?;
+            let device = skyward_config::DeviceConfig::load(&config)?;
+            if let Some(modules) = &marble_fastboot_modules {
+                ensure!(device.device.codename == "marble", "Marble Fastbootd modules are only for Marble");
+                add_marble_fastboot_modules(&mut rd, modules)?;
+            }
+            if device.device.codename == "marble" {
+                add_marble_runtime(&mut rd)?;
+                rd.add("skyward-data-readonly", 0o644, Vec::new())?;
+                rd.add("skyward-platform-binder", 0o644, Vec::new())?;
+            }
             rd.replace(paths::RECOVERY, read(&binary)?)?;
             // Install scripts look for the commands a stock recovery lacks
             // among its programs, and its unzip there too, a link to ziptool
@@ -155,6 +172,12 @@ fn main() -> Result<()> {
                 rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
             }
             rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
+            // A diagnostic build says so with a file in the ramdisk, which
+            // the recovery service looks for before it keeps a second copy
+            // of its log on the metadata partition.
+            if diag {
+                rd.add("skyward-diag", 0o644, b"diagnostic build\n".to_vec())?;
+            }
             // On an unlocked device adbd keeps root when ro.secure is 0 and
             // lets any computer in without authorization when ro.adb.secure is
             // 0; init lets a later line of a property file override an earlier
@@ -174,7 +197,7 @@ fn main() -> Result<()> {
         }
         Cmd::Stock { config, out } => {
             let stock = skyward_config::DeviceConfig::load(&config)?.stock.with_context(|| format!("{} names no stock build", config.display()))?;
-            println!("version={}\npackage={}\nrecovery={}", stock.version, stock.package, stock.recovery);
+            println!("version={}\npackage={}\nrecovery={}", stock.version, stock.package.as_deref().unwrap_or("(not named)"), stock.recovery);
             match out {
                 Some(out) => take_stock_recovery(&stock, &out),
                 None => Ok(()),
@@ -183,7 +206,7 @@ fn main() -> Result<()> {
         Cmd::Described { config, partitions, out } => {
             let stock = skyward_config::DeviceConfig::load(&config)?.stock.with_context(|| format!("{} names no stock build", config.display()))?;
             let partitions = if partitions.is_empty() { skyward_programs::phone::PARTITIONS.map(str::to_string).to_vec() } else { partitions };
-            described::take(&stock.package, &partitions, &out)
+            described::take(stock.package.as_deref().with_context(|| "the configuration names no package for its stock build, so nothing can be taken out of it")?, &partitions, &out)
         }
     }
 }
@@ -194,12 +217,76 @@ const RECOVERY: &str = "recovery";
 /// Take the recovery partition out of the stock build's full update package
 /// on its server, reading only what that partition takes of it, and write it
 /// to `out` once its SHA-256 is the one the configuration names.
+fn add_marble_fastboot_modules(rd: &mut Ramdisk, directory: &Path) -> Result<()> {
+    for name in ["modules.load", "modules.dep", "msm_drm.ko", "dwc3-msm.ko"] {
+        ensure!(directory.join(name).is_file(), "Marble Fastbootd modules lack {name}");
+    }
+    let mut files = std::fs::read_dir(directory)?.collect::<std::io::Result<Vec<_>>>()?;
+    files.sort_by_key(|entry| entry.file_name());
+    for entry in files {
+        ensure!(entry.file_type()?.is_file(), "not a regular file: {}", entry.path().display());
+        let name = entry.file_name();
+        let name = name.to_str().context("invalid Fastbootd module filename")?;
+        ensure!(name.ends_with(".ko") || matches!(name, "modules.load" | "modules.dep" | "modules.options"),
+                "unexpected Fastbootd module file {name}");
+        rd.add(&format!("{}/{name}", paths::MARBLE_FASTBOOT_MODULES), 0o644, std::fs::read(entry.path())?)?;
+    }
+    Ok(())
+}
+
+fn add_marble_runtime(rd: &mut Ramdisk) -> Result<()> {
+    const INIT: &str = "system/etc/init/hw/init.rc";
+    rd.mkdir("apex/com.android.runtime")?;
+    rd.link("system/bin/bootstrap/linker64", "/apex/com.android.runtime/bin/linker64")?;
+    // Fastbootd starts before vendor is mounted. Keep the stock read-only
+    // firmware entry with the recovery so this path can resolve the active slot.
+    const FSTAB: &str = "system/etc/recovery.fstab";
+    let mut fstab = rd.find(FSTAB).context("stock Marble Recovery has no fstab")?.data.clone();
+    fstab.extend_from_slice(b"\n/dev/block/bootdevice/by-name/modem /vendor/firmware_mnt vfat ro,shortname=lower,uid=1000,gid=1000,dmask=227,fmask=337,context=u:object_r:firmware_file:s0 wait,slotselect\n");
+    rd.replace(FSTAB, fstab)?;
+    let entry = rd.find(INIT).context("stock Recovery has no init.rc")?;
+    let init = std::str::from_utf8(&entry.data).context("read stock Recovery init.rc")?;
+    anyhow::ensure!(
+        !init.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            fields.next() == Some("service") && matches!(fields.next(), Some("servicemanager" | "hwservicemanager"))
+        }),
+        "stock Recovery already defines a Binder service directory"
+    );
+    let usb_default = "    setprop sys.usb.configfs 0\n";
+    anyhow::ensure!(init.matches(usb_default).count() == 1, "unexpected stock USB setup");
+    let mut init = init.replacen(usb_default, "    setprop sys.usb.configfs 1\n    setprop sys.usb.controller a600000.dwc3\n", 1);
+    // The daemon's linker and FunctionFS errors should remain visible in
+    // the kernel ring even when the Android log service is unavailable.
+    let fastboot = "    seclabel u:r:fastbootd:s0\n";
+    ensure!(init.matches(fastboot).count() == 1, "unexpected stock Fastbootd service");
+    init = init.replacen(fastboot, &format!("{fastboot}    stdio_to_kmsg\n"), 1);
+    init.push_str(include_str!("marble-runtime.rc"));
+    rd.replace(INIT, init.into_bytes())?;
+
+    // Init domain transitions can ignore LD_LIBRARY_PATH. Describe the
+    // installed service binaries' directories to bionic explicitly.
+    const LINKER_CONFIG: &str = "system/etc/ld.config.txt";
+    let entry = rd.find(LINKER_CONFIG).context("stock Recovery has no linker configuration")?;
+    let defaults = std::str::from_utf8(&entry.data).context("read stock Recovery linker configuration")?;
+    let (directories, recovery) = defaults.split_once("[recovery]").context("stock linker configuration has no Recovery section")?;
+    let mut config = String::from("dir.skyward_services = /mnt/system/system/bin\ndir.skyward_services = /mnt/system_ext/bin\ndir.skyward_vendor = /vendor/bin/hw/\n");
+    config.push_str(directories);
+    config.push_str("[recovery]");
+    config.push_str(recovery);
+    config.push_str(include_str!("marble-linker.conf"));
+    config.push_str(include_str!("marble-vendor-linker.conf"));
+    rd.replace(LINKER_CONFIG, config.into_bytes())?;
+    rd.add("system/etc/skyward-launch-service.sh", 0o644, include_bytes!("marble-launch-service.sh").to_vec())
+}
+
 fn take_stock_recovery(stock: &skyward_config::Stock, out: &Path) -> Result<()> {
     let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).with_context(|| format!("make {}", parent.display()))?;
     // Taken out beside where it goes, so it is moved there whole.
     let work = tempfile::Builder::new().prefix(".stock").tempdir_in(parent).with_context(|| format!("make a folder in {}", parent.display()))?;
-    let payload = unpayload::Payload::open_url(&stock.package).with_context(|| format!("open {}", stock.package))?;
+    let package = stock.package.as_deref().with_context(|| "the configuration names no package for its stock build, so its recovery partition cannot be taken out of it")?;
+    let payload = unpayload::Payload::open_url(package).with_context(|| format!("open {package}"))?;
     let options = unpayload::ExtractOptions { output_dir: work.path().to_path_buf(), partitions: vec![RECOVERY.into()], ..Default::default() };
     let report = |event: unpayload::Event<'_>| match event {
         unpayload::Event::Started { partitions } => {
@@ -210,10 +297,10 @@ fn take_stock_recovery(stock: &skyward_config::Stock, out: &Path) -> Result<()> 
         unpayload::Event::Extracted(image) => println!("took {} out: {} bytes", image.partition, image.size),
         unpayload::Event::Progress { .. } => {}
     };
-    let taken = payload.extract(&options, &report).with_context(|| format!("take {RECOVERY} out of {}", stock.package))?;
-    let image = taken.iter().find(|i| i.partition == RECOVERY).with_context(|| format!("{} holds no {RECOVERY} partition", stock.package))?;
+    let taken = payload.extract(&options, &report).with_context(|| format!("take {RECOVERY} out of {package}"))?;
+    let image = taken.iter().find(|i| i.partition == RECOVERY).with_context(|| format!("{package} holds no {RECOVERY} partition"))?;
     let sum = hex::encode(image.sha256.as_deref().context("the package's own sum of the image was not checked")?);
-    ensure!(sum == stock.recovery, "the {RECOVERY} partition in {} has the SHA-256 {sum}, where the configuration names {}", stock.package, stock.recovery);
+    ensure!(sum == stock.recovery, "the {RECOVERY} partition in {package} has the SHA-256 {sum}, where the configuration names {}", stock.recovery);
     std::fs::rename(&image.path, out).with_context(|| format!("move {} to {}", image.path.display(), out.display()))?;
     println!("wrote {} ({} bytes), its SHA-256 the one the configuration names", out.display(), image.size);
     Ok(())
