@@ -48,11 +48,13 @@ const MARBLE_LINKER: &str = "/apex/com.android.runtime/bin/linker64";
 const MARBLE_KEYMINT: &str = "/vendor/bin/hw/android.hardware.security.keymint-service-qti";
 const MARBLE_CXX: &str = "/mnt/system/system/lib64/libc++.so";
 
-fn uses_marble_linker(path: &str) -> bool {
+fn uses_marble_linker(path: &str, recovery_root: &Path) -> bool {
     matches!(path,
         MARBLE_KEYMINT | "/vendor/bin/ssgtzd" |
         "/vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti")
-        && Path::new("/skyward-data-readonly").exists()
+        // This marker selects the installed system's Binder stack. Data
+        // mount mode has no bearing on which runtime these programs need.
+        && recovery_root.join("skyward-platform-binder").is_file()
 }
 
 /// Keep each program running, one thread per program: start it, and start
@@ -400,7 +402,7 @@ fn run(s: &Service, who: &Credentials, given: &Given) -> Result<String> {
 /// as `who`. Where init sets it folders of libraries of its own, they are
 /// searched after those it is given here.
 fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, OwnedFd)]) -> Command {
-    let marble = uses_marble_linker(&s.path);
+    let marble = uses_marble_linker(&s.path, Path::new("/"));
     let mut cmd = if marble {
         let mut loader = Command::new(MARBLE_LINKER);
         loader.arg(&s.path);
@@ -568,7 +570,7 @@ pub fn running(path: &str) -> Option<u32> {
         if executable == Path::new(path) {
             return Some(pid);
         }
-        if executable != Path::new(MARBLE_LINKER) || !uses_marble_linker(path) {
+        if executable != Path::new(MARBLE_LINKER) || !uses_marble_linker(path, Path::new("/")) {
             return None;
         }
         let argv = fs::read(directory.join("cmdline")).ok()?;
@@ -599,5 +601,29 @@ fn wait_for(pid: u32) -> Result<()> {
         if e.kind() != io::ErrorKind::Interrupted {
             return Err(e).context("wait on the pidfd");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marble_secure_services_use_platform_linker_with_writable_data() {
+        let recovery = tempfile::tempdir().unwrap();
+        let root = recovery.path();
+        fs::write(root.join("skyward-platform-binder"), []).unwrap();
+        assert!(!root.join("skyward-data-readonly").exists());
+        for service in [
+            MARBLE_KEYMINT,
+            "/vendor/bin/ssgtzd",
+            "/vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti",
+        ] {
+            assert!(uses_marble_linker(service, root));
+        }
+        assert!(!uses_marble_linker("/vendor/bin/qseecomd", root));
+        fs::remove_file(root.join("skyward-platform-binder")).unwrap();
+        fs::write(root.join("skyward-data-readonly"), []).unwrap();
+        assert!(!uses_marble_linker(MARBLE_KEYMINT, root));
     }
 }
