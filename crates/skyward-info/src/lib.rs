@@ -7,7 +7,7 @@ use std::ffi::CStr;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Mutex;
 
@@ -30,6 +30,8 @@ const SYS_BLOCK: &str = "/sys/class/block";
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeviceInfo {
     pub model: String,
+    pub regulatory: Option<String>,
+    pub maintainer: Option<String>,
     pub codename: String,
     pub soc: Option<skyward_config::Names>,
     pub cpu: Option<Cpu>,
@@ -56,14 +58,37 @@ pub struct DeviceInfo {
     pub boot: Boot,
 }
 
+/// Ported systems sometimes report the donor's market name. Only a known
+/// Marble hardware identifier may override the device profile.
+pub fn marble_identity<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<(&'static str, &'static str)> {
+    ids.into_iter().find_map(|id| match id.trim() {
+        "23049RAD8C" => Some(("REDMI Turbo 2", "23049RAD8C")),
+        "23049PCD8G" => Some(("POCO F5", "23049PCD8G")),
+        "23049PCD8I" => Some(("POCO F5", "23049PCD8I")),
+        _ => None,
+    })
+}
+
+fn identity(cfg: &DeviceConfig, get: impl Fn(&str) -> Option<String>) -> (String, Option<String>) {
+    if cfg.device.codename == "marble" {
+        let candidates = [get("ro.product.vendor.model"), get("ro.product.model"),
+            prop("ro.product.vendor.model"), prop("ro.product.model"), Some(cfg.device.model.clone())];
+        if let Some((name, id)) = marble_identity(candidates.iter().filter_map(Option::as_deref)) {
+            return (name.into(), Some(id.into()));
+        }
+    }
+    (get("ro.product.marketname").unwrap_or_else(|| cfg.device.model.clone()), None)
+}
+
 impl DeviceInfo {
     /// What the phone's configuration alone tells of it, with `battery`
     /// for the battery: the details the pages come up with where the
     /// phone's could not be read, until a later reading brings them.
     pub fn of_config(cfg: &DeviceConfig, battery: Option<Battery>) -> DeviceInfo {
         let d = &cfg.display;
+        let (model, regulatory) = identity(cfg, |_| None);
         DeviceInfo {
-            model: cfg.device.model.clone(),
+            model, regulatory, maintainer: cfg.device.maintainer.clone(),
             codename: cfg.device.codename.clone(),
             soc: cfg.device.soc.clone(),
             cpu: None,
@@ -309,10 +334,9 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         Some(other) => bail!("androidboot.vbmeta.device_state {other:?}"),
     };
     let system = SystemProps::current()?;
+    let (model, regulatory) = identity(cfg, |key| system.get(key));
     Ok(DeviceInfo {
-        // The system names the exact edition; the configured model covers a
-        // system whose partitions are not mounted.
-        model: system.get("ro.product.marketname").unwrap_or_else(|| cfg.device.model.clone()),
+        model, regulatory, maintainer: cfg.device.maintainer.clone(),
         codename: cfg.device.codename.clone(),
         soc: cfg.device.soc.clone(),
         cpu: Some(cpu(Path::new(CPU))?),
@@ -325,7 +349,14 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         time_zone: system.get(TIME_ZONE).filter(|zone| !zone.is_empty()),
         security_patch: system.get("ro.build.version.security_patch").map(|s| s.parse()).transpose()?,
         kernel: Some(kernel_release()?),
-        storage: Some(storage()?),
+        storage: match storage() {
+            Ok(s) => Some(s),
+            Err(err) if cfg.device.codename == "marble" => {
+                skyward_sys::kmsg(&format!("userdata size unavailable: {err:#}"))?;
+                None
+            }
+            Err(err) => return Err(err),
+        },
         battery,
         slot: skyward_vab::current_slot()?,
         snapshot: skyward_vab::snapshot_state()?,
@@ -429,30 +460,77 @@ const BOOT_PROPS: &str = "ro.boot.";
 /// after them, as Xiaomi's odm imports what each hardware version sets; so
 /// they come first here too, the same in a recovery as in the system.
 pub fn installed_props(slot: Slot) -> Result<HashMap<String, String>> {
+    read_installed_props(
+        slot,
+        skyward_vab::mounted_partitions(slot)?,
+        skyward_sys::props(BOOT_PROPS).into_iter().collect(),
+    )
+}
+
+fn read_installed_props(
+    slot: Slot,
+    mut parts: Vec<skyward_vab::Mounted>,
+    mut props: HashMap<String, String>,
+) -> Result<HashMap<String, String>> {
     let base = |m: &skyward_vab::Mounted| -> String {
         m.partition.strip_suffix(slot.suffix()).expect("mounted partitions carry the slot suffix").to_string()
     };
-    let mut parts = skyward_vab::mounted_partitions(slot)?;
     parts.sort_by_key(|m| PROP_ORDER.iter().position(|b| *b == base(m)).unwrap_or(PROP_ORDER.len()));
-    let mut props: HashMap<String, String> = skyward_sys::props(BOOT_PROPS).into_iter().collect();
+    let roots: HashMap<_, _> = parts.iter().map(|m| (base(m), m.mount_point.as_path())).collect();
+    let resolve = |path: &Path| installed_prop_path(path, &roots);
     for m in &parts {
-        let files: &[&str] = match base(m).as_str() {
-            "system" => &["system/build.prop"],
+        let name = base(m);
+        let files: &[&str] = match name.as_str() {
+            "system" => &["build.prop"],
             "vendor" => &["default.prop", "build.prop"],
             _ => &["etc/build.prop"],
         };
         for f in files {
-            let path = m.mount_point.join(f);
-            match fs::metadata(&path) {
+            let path = Path::new("/").join(&name).join(f);
+            match resolve(&path) {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+                Err(e) => return Err(e).with_context(|| format!("resolve {}", path.display())),
                 Ok(_) => {}
             }
-            rsproperties::load_properties_from_file(&path, None, "u:r:init:s0", &mut props)
+            rsproperties::load_properties_from_file_with_resolver(&path, None, "u:r:init:s0", &mut props, &resolve)
                 .with_context(|| format!("read {}", path.display()))?;
         }
     }
     Ok(props)
+}
+
+/// Resolve Android paths against this slot's mounts. System-as-root is also
+/// the backing filesystem for root-level ROM directories such as my_manifest.
+fn installed_prop_path(path: &Path, roots: &HashMap<String, &Path>) -> std::io::Result<PathBuf> {
+    let missing = || std::io::Error::new(ErrorKind::NotFound, "no installed ROM partition for property file");
+    let Ok(relative) = path.strip_prefix("/") else {
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, "property import must be absolute"));
+    };
+    if relative.components().any(|component| !matches!(component, Component::Normal(_))) {
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, "property import must stay in the installed ROM"));
+    }
+    let name = relative.iter().next().and_then(|name| name.to_str()).ok_or_else(missing)?;
+    let (root, inside) = match name {
+        // Some installed builds refer to the first-stage mount for vendor.
+        "mnt" => {
+            let from_mount = relative.strip_prefix("mnt").expect("first component is mnt");
+            let name = from_mount.iter().next().and_then(|name| name.to_str()).ok_or_else(missing)?;
+            let root = roots.get(name).ok_or_else(missing)?;
+            (*root, from_mount.strip_prefix(name).expect("first component is the mount name"))
+        }
+        "system" => (*roots.get("system").ok_or_else(missing)?, relative),
+        name => match roots.get(name) {
+            Some(root) => (*root, relative.strip_prefix(name).expect("first component is the partition name")),
+            None => (*roots.get("system").ok_or_else(missing)?, relative),
+        },
+    };
+    let root = root.canonicalize()?;
+    let file = root.join(inside).canonicalize()?;
+    let info = fs::metadata(&file)?;
+    if !file.starts_with(&root) || info.dev() != fs::metadata(&root)?.dev() || !info.is_file() {
+        return Err(std::io::Error::new(ErrorKind::PermissionDenied, "property import is outside its installed partition or is not a regular file"));
+    }
+    Ok(file)
 }
 
 fn read(path: impl AsRef<Path>) -> Result<String> {
@@ -568,13 +646,15 @@ fn battery(root: &Path) -> Result<Option<Battery>> {
         Err(e) => return Err(e).with_context(|| format!("read {}", root.display())),
     };
     let mut dirs: Vec<_> = entries.map(|e| e.map(|e| e.path())).collect::<Result<_, _>>()?;
-    dirs.sort();
+    dirs.sort_by_key(|p|(p.file_name().is_none_or(|n|n!="battery"),p.clone()));
     let mut first = None;
     let mut plugged = false;
     for dir in dirs {
         match read_opt(dir.join("type"))?.as_deref() {
             Some("Battery") => {
-                first.get_or_insert(dir);
+                if dir.join("capacity").is_file() && dir.join("status").is_file() {
+                    first.get_or_insert(dir);
+                }
             }
             Some(_) => plugged |= online(&dir)?,
             None => {}
@@ -628,6 +708,82 @@ fn said_online(read: std::io::Result<String>) -> std::io::Result<bool> {
 mod tests {
     use super::*;
 
+    const VENDOR_PATCH: &str = "ro.vendor.build.security_patch";
+
+    fn prop_part(root: &Path, name: &str) -> skyward_vab::Mounted {
+        skyward_vab::Mounted {
+            partition: format!("{name}_a"),
+            device: "/dev/null".into(),
+            mount_point: root.join(name),
+            filesystem: "erofs".into(),
+        }
+    }
+
+    fn write_prop(root: &Path, file: &str, text: &str) {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn installed_rom_reapplies_manifest_after_vendor() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_prop(root, "system/system/build.prop", "import /my_manifest/build.prop\n");
+        write_prop(root, "system/my_manifest/build.prop", &format!("{VENDOR_PATCH}=2025-07-01\n"));
+        write_prop(root, "vendor/build.prop", &format!("{VENDOR_PATCH}=2025-01-01\n"));
+        write_prop(root, "odm/etc/build.prop", "import /my_manifest/build.prop\n");
+        let parts = ["odm", "vendor", "system"].into_iter().map(|p| prop_part(root, p)).collect();
+        let props = read_installed_props(Slot::A, parts, HashMap::new()).unwrap();
+        assert_eq!(props[VENDOR_PATCH], "2025-07-01");
+    }
+
+    #[test]
+    fn installed_rom_resolves_mounted_alias_and_expands_boot_property() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_prop(root, "vendor/build.prop", "import /mnt/vendor/etc/${ro.boot.sku}/extra.prop\n");
+        write_prop(root, "vendor/etc/marble/extra.prop", "ro.vendor.test=from-slot\n");
+        let props = read_installed_props(
+            Slot::A,
+            vec![prop_part(root, "vendor")],
+            HashMap::from([("ro.boot.sku".into(), "marble".into())]),
+        )
+        .unwrap();
+        assert_eq!(props["ro.vendor.test"], "from-slot");
+    }
+
+    #[test]
+    fn installed_rom_never_reads_property_files_outside_its_mounts() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_prop(root, "outside.prop", "ro.escaped=1\n");
+        write_prop(
+            root,
+            "system/system/build.prop",
+            &format!("import {}/outside.prop\nimport /my_manifest/build.prop\nro.marker=ok\n", root.display()),
+        );
+        fs::create_dir(root.join("system/my_manifest")).unwrap();
+        symlink(root.join("outside.prop"), root.join("system/my_manifest/build.prop")).unwrap();
+        let props = read_installed_props(Slot::A, vec![prop_part(root, "system")], HashMap::new()).unwrap();
+        assert!(!props.contains_key("ro.escaped"));
+        assert_eq!(props["ro.marker"], "ok");
+    }
+
+    #[test]
+    #[ignore = "requires read-only installed ROM image mounts and the observed Android property"]
+    fn installed_rom_matches_recorded_vendor_patch() {
+        let root = std::env::var_os("SKYWARD_TEST_ROM_PROP_ROOT").unwrap();
+        let root = Path::new(&root);
+        let parts = PROP_ORDER.iter().filter(|p| root.join(p).is_dir()).map(|p| prop_part(root, p)).collect();
+        let props = read_installed_props(Slot::A, parts, HashMap::new()).unwrap();
+        let expected = std::env::var("SKYWARD_TEST_VENDOR_PATCH").unwrap();
+        eprintln!("installed {VENDOR_PATCH}={}", props[VENDOR_PATCH]);
+        assert_eq!(props[VENDOR_PATCH], expected);
+    }
+
     #[test]
     fn cpulist_ranges_and_singles() {
         assert_eq!(cpulist("0-7").unwrap(), (0..8).collect::<Vec<_>>());
@@ -640,7 +796,7 @@ mod tests {
     #[test]
     fn a_report_tells_what_is_known_of_the_phone_and_then_the_properties() {
         let info = DeviceInfo {
-            model: "Xiaomi 13 Ultra".into(),
+            model: "Xiaomi 13 Ultra".into(), regulatory: None, maintainer: None,
             codename: "ishtar".into(),
             soc: None,
             cpu: Some(Cpu { cores: 8, max_khz: Some(3_187_200) }),
@@ -793,4 +949,13 @@ mod tests {
         assert!(!said_online(Err(Error::from(ErrorKind::NotFound))).unwrap(), "a supply without the file");
         assert!(said_online(Err(Error::from(ErrorKind::PermissionDenied))).is_err(), "anything else is an error");
     }
+}
+
+#[test]
+fn marble_variant_priority() {
+    assert_eq!(marble_identity(["23049RAD8C", "23049PCD8I"]), Some(("REDMI Turbo 2", "23049RAD8C")));
+    for id in ["23049PCD8G", "23049PCD8I"] {
+        assert_eq!(marble_identity(["other", id]), Some(("POCO F5", id)));
+    }
+    assert_eq!(marble_identity(["unknown"]), None);
 }

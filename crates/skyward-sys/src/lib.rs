@@ -1,7 +1,8 @@
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -178,29 +179,104 @@ pub fn power(target: Power) -> Result<()> {
 /// The folder the recovery service keeps what it makes for itself in, for
 /// as long as the phone stays in recovery: its logs, the screenshots that
 /// wait for internal storage, the supplicant's settings. Install scripts
-/// written for other recoveries often empty /tmp before they start; this
+/// written for other recoveries often empty /tmp before they start, so this
 /// folder is out of their way.
-pub const RUN: &str = "/skyward/run";
+///
+/// Under `/metadata/ota`, which is the one place a recovery may write: the
+/// root of a recovery is the ramdisk, labelled `rootfs`, and the recovery's
+/// own domain has only `search` there — no `create`, no `add_name`, so a
+/// folder at `/skyward/run` fails with EACCES before the recovery has done
+/// anything. `/tmp` is a tmpfs it may write, but install scripts empty it.
+/// `/metadata` itself allows only `getattr` and `mounton`; its `ota`
+/// subdirectory is labelled `ota_metadata_file`, on which the recovery may
+/// create, rename and write, and which the booted system can still read.
+pub const RUN: &str = "/metadata/ota/skyward/run";
 
-/// Where the recovery service keeps the lines it writes to the kernel log
-/// for as long as the phone stays in recovery.
-pub const LOG: &str = "/skyward/run/recovery.log";
+/// Where checkpoints of the Recovery log are saved.
+pub const LOG: &str = "/metadata/ota/skyward/run/recovery.log";
 
-/// The file [`kmsg`] writes its lines to as well, once [`keep_log`] opened
-/// it.
-static KEPT: OnceLock<Mutex<File>> = OnceLock::new();
+/// The active recovery log is on a tmpfs and never pins /metadata.
+pub const LIVE_LOG: &str = "/dev/skyward-recovery.log";
 
-/// Whether the file [`keep_log`] opened was there already, an earlier run
-/// of the recovery service having kept its log in it.
+#[derive(Default)]
+struct LogFiles {
+    live: Option<File>,
+    diagnostics: Vec<PathBuf>,
+    paused: usize,
+}
+
+static LOG_FILES: OnceLock<Mutex<LogFiles>> = OnceLock::new();
 static RUNS_AGAIN: OnceLock<bool> = OnceLock::new();
 
-/// Keep every line [`kmsg`] writes from now on in the file at `path` as
-/// well, after what an earlier run left there.
+fn log_files() -> &'static Mutex<LogFiles> {
+    LOG_FILES.get_or_init(|| Mutex::new(LogFiles::default()))
+}
+
+/// Append to the RAM log, including lines an earlier recovery process
+/// already wrote during this boot.
 pub fn keep_log(path: &Path) -> Result<()> {
+    let mut logs = log_files().lock().expect("nothing panics while writing the log");
     let again = path.exists();
-    let file = OpenOptions::new().create(true).append(true).open(path).with_context(|| format!("open {}", path.display()))?;
-    KEPT.set(Mutex::new(file)).map_err(|_| anyhow!("the log is kept in a file already"))?;
-    RUNS_AGAIN.set(again).map_err(|_| anyhow!("the log is kept in a file already"))
+    let file = OpenOptions::new().create(true).read(true).append(true)
+        .mode(0o600).open(path).with_context(|| format!("open {}", path.display()))?;
+    RUNS_AGAIN.set(again).map_err(|_| anyhow!("the log is kept in a file already"))?;
+    logs.live = Some(file);
+    Ok(())
+}
+
+/// A diagnostic build may still keep an immediate on-disk copy. Open it
+/// for each write, so a log can never hold a persistent mount open.
+pub fn keep_log_also(path: &Path) -> Result<()> {
+    let mut logs = log_files().lock().expect("nothing panics while writing the log");
+    drop(OpenOptions::new().create(true).append(true).open(path)
+        .with_context(|| format!("open {}", path.display()))?);
+    logs.diagnostics.push(path.to_owned());
+    Ok(())
+}
+
+/// Pause writes to diagnostic destinations until update_engine has returned
+/// /metadata. Taking the same lock as the writer waits for its file to close.
+pub fn pause_disk_logs() -> DiskLogPause {
+    log_files().lock().expect("nothing panics while writing the log").paused += 1;
+    DiskLogPause(())
+}
+
+#[must_use = "keep diagnostic logging paused for the entire OTA"]
+pub struct DiskLogPause(());
+
+impl Drop for DiskLogPause {
+    fn drop(&mut self) {
+        log_files().lock().expect("nothing panics while writing the log").paused -= 1;
+    }
+}
+
+/// Read a consistent snapshot without depending on the tmpfs path still
+/// existing. Some third-party install scripts clear files under /tmp.
+pub fn recovery_log() -> Result<Vec<u8>> {
+    let logs = log_files().lock().expect("nothing panics while writing the log");
+    let Some(file) = &logs.live else {
+        return Ok(std::fs::read(LOG)?);
+    };
+    let mut bytes = vec![0; file.metadata()?.len().try_into()?];
+    file.read_exact_at(&mut bytes, 0)?;
+    Ok(bytes)
+}
+
+impl LogFiles {
+    fn append(&mut self, text: &str) -> Result<()> {
+        if let Some(file) = &mut self.live {
+            file.write_all(text.as_bytes()).context("write the Recovery RAM log")?;
+        }
+        if self.paused == 0 {
+            for path in &self.diagnostics {
+                // An optional diagnostic log may sit on read-only storage
+                // after an update. Keep the RAM and kernel logs usable.
+                let _ = OpenOptions::new().append(true).open(path)
+                    .and_then(|mut file| file.write_all(text.as_bytes()));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Whether the recovery service runs again since the phone started, as the
@@ -227,13 +303,10 @@ const RECORD_MOST: usize = 1024 - 48;
 /// file takes the text first and whole; the kernel takes each of its lines
 /// as a record of its own, and a line longer than a record as several.
 pub fn kmsg(text: &str) -> Result<()> {
-    let kept = match KEPT.get() {
-        Some(kept) => {
-            let mut kept = kept.lock().expect("nothing panics while writing the log");
-            since_boot().and_then(|at| writeln!(kept, "[{:>12.6}] {text}", at.as_secs_f64()).with_context(|| format!("write {LOG}")))
-        }
-        None => Ok(()),
-    };
+    let kept = since_boot().and_then(|at| {
+        log_files().lock().expect("nothing panics while writing the log")
+            .append(&format!("[{:>12.6}] {text}\n", at.as_secs_f64()))
+    });
     let mut f = OpenOptions::new().write(true).open("/dev/kmsg")?;
     for record in written(text) {
         f.write_all(record.as_bytes())?;

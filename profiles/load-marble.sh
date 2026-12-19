@@ -1,0 +1,18 @@
+#!/system/bin/sh
+# Executed once, before class_start default. No payload is ever written to disk.
+set -eu
+export PATH=/system/bin
+umask 077
+slot=$(getprop ro.boot.slot_suffix)
+case "$slot" in _a|_b) ;; *) exit 2 ;; esac
+release=$(uname -r)
+case "$release" in *[!A-Za-z0-9._+-]*) exit 3 ;; 5.10.*|6.6.*) ;; *) exit 3 ;; esac
+base=/tmp/vendor_modules
+image=/dev/block/by-name/vendor_boot$slot
+if [ ! -b "$image" ]; then image=/dev/block/bootdevice/by-name/vendor_boot$slot; fi
+[ -b "$image" ] || exit 4
+mkdir "$base"
+mkdir -p "$base/lib/modules/$release"
+unpackbootimg "$image" "$base/lib/modules/$release"
+depmod -b "$base" "$release"
+printf '%s %s\n' "$slot" "$release" > "$base/ready"

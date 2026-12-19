@@ -87,25 +87,40 @@ pub struct Opened {
     pub checked: Option<Checked>,
 }
 
+fn read_only() -> bool {
+    Path::new("/skyward-data-readonly").exists()
+}
+
 /// Open the phone's data partition: where the phone encrypts it whole,
 /// unwrap the key it is encrypted with and give that to the storage
 /// hardware; check the filesystem where the phone's table asks for it,
-/// and mount it writable, as the phone mounts it. The names and contents
+/// and mount it. Read-only mode skips the filesystem check and journal replay. The names and contents
 /// of each user's own files stay encrypted until that user's key is let in
 /// as well. A partition that does not mount leaves no device behind.
-fn open(keys: Option<&KeyMint>, entries: &[Entry]) -> Result<Opened> {
-    let reached = reach(keys, entries)?;
+fn open(keys: Option<&KeyMint>, entries: &[Entry], read_only: bool) -> Result<Opened> {
+    let reached = reach(keys, entries, read_only)?;
     let mounted = (|| -> Result<(Option<Checked>, String)> {
         // A phone that names the partition once per filesystem it might
         // hold mounts it with the entry of the one it holds.
         let holds = skyward_block::probe::filesystem(&reached.device)?;
         let entry = entries.iter().find(|e| holds.as_ref() == Some(&e.filesystem)).unwrap_or(&entries[0]);
-        let checked = match entry.extras.iter().any(|e| e == "check") {
+        let checked = match !read_only && entry.extras.iter().any(|e| e == "check") {
             true => Some(skyward_block::fsck::check(&reached.device, &entry.filesystem)?),
             false => None,
         };
         std::fs::create_dir_all(MOUNT).with_context(|| format!("make {MOUNT}"))?;
-        mount::mount(&reached.device, Path::new(MOUNT), &entry.filesystem, &entry.options)?;
+        let mut options = entry.options.clone();
+        if read_only {
+            options.retain(|option| option != "rw" && option != "ro");
+            options.push("ro".into());
+            let no_replay = match entry.filesystem.as_str() {
+                "ext4" => "noload",
+                "f2fs" => "norecovery",
+                filesystem => anyhow::bail!("no read-only decryption mode for {filesystem}"),
+            };
+            options.push(no_replay.into());
+        }
+        mount::mount(&reached.device, Path::new(MOUNT), &entry.filesystem, &options)?;
         Ok((checked, entry.filesystem.clone()))
     })();
     match mounted {
@@ -141,14 +156,14 @@ impl Reached {
 /// through: the partition mapped decrypted, under the key the phone keeps
 /// for it, where an entry of its table has it encrypted whole, and the
 /// partition itself where none has.
-fn reach(keys: Option<&KeyMint>, entries: &[Entry]) -> Result<Reached> {
+fn reach(keys: Option<&KeyMint>, entries: &[Entry], read_only: bool) -> Result<Reached> {
     let device = skyward_block::fstab::device(&entries[0])?;
     let Some((entry, encryption)) = encryption::whole(entries)? else {
         return Ok(Reached { device: PathBuf::from(device), mapped: false });
     };
     let key = storage_key(key_service(keys)?, entry, &encryption)?;
     let sectors = skyward_block::size_bytes(&device)? / 512;
-    let mapped = dm::create(MAPPED, &[target(&device, sectors, &key, &encryption)], false)?;
+    let mapped = dm::create(MAPPED, &[target(&device, sectors, &key, &encryption)], read_only)?;
     Ok(Reached { device: mapped, mapped: true })
 }
 
@@ -157,7 +172,8 @@ fn reach(keys: Option<&KeyMint>, entries: &[Entry]) -> Result<Reached> {
 /// closed again once done with.
 pub fn reach_unmounted(keys: Option<&KeyMint>) -> Result<Reached> {
     anyhow::ensure!(!mount::is_mount_point(Path::new(MOUNT))? && dm::status(MAPPED)?.is_none(), "the data partition is open");
-    reach(keys, &table()?)
+    anyhow::ensure!(!read_only(), "this Recovery allows read-only Data access");
+    reach(keys, &table()?, false)
 }
 
 /// Show the owner's shared storage at /sdcard; shown already, it stays.
@@ -213,9 +229,16 @@ pub struct Opening {
 /// has encrypted in neither way is opened without.
 pub fn open_without_credential(keys: Option<&KeyMint>) -> Result<Opening> {
     let entries = table()?;
+    let read_only = read_only();
     let mounted = match mount::is_mount_point(Path::new(MOUNT))? {
-        true => None,
-        false => Some(open(keys, &entries)?),
+        true => {
+            if read_only {
+                let readonly = mount::is_read_only(Path::new(MOUNT)).context("inspect the existing Data mount")?;
+                anyhow::ensure!(readonly, "Data is already mounted writable");
+            }
+            None
+        }
+        false => Some(open(keys, &entries, read_only)?),
     };
     // A phone whose table has no file of the partition encrypted reads
     // every name and every file as it is: there is no key to let in, and
@@ -233,6 +256,12 @@ pub fn open_without_credential(keys: Option<&KeyMint>) -> Result<Opening> {
     let mut closed = Vec::new();
     let mut owner = Note::default();
     for user in open_users(service)? {
+        // HyperOS can provision DE keys before a secondary profile has a
+        // credential directory. Leave its CE storage locked and continue.
+        if user != OWNER && missing_secondary_dir(user, std::fs::symlink_metadata(blobs(user))) {
+            eprintln!("Skyward: leaving user {user} locked (no spblob directory)");
+            continue;
+        }
         let protector = protector(user)?;
         match protector.lock {
             None => {
@@ -584,4 +613,24 @@ fn secret_note(user: u32, synthetic_password: &[u8]) -> Result<Note> {
         Ok(token) => Note { token: Some(token), refused: None },
         Err(e) => Note { token: None, refused: Some(format!("{e:#}")) },
     })
+}
+
+// Only an absent directory is optional. All other errors still go through
+// protector(), including a missing owner record or an incomplete blob set.
+fn missing_secondary_dir(user: u32, result: std::io::Result<std::fs::Metadata>) -> bool {
+    user != OWNER && matches!(result, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[cfg(test)]
+mod marble_profile_tests {
+    use super::*;
+    use std::io::ErrorKind;
+    #[test]
+    fn owner_and_secondary_profiles() {
+        assert!(!missing_secondary_dir(OWNER, Err(ErrorKind::NotFound.into())));
+        assert!(missing_secondary_dir(666, Err(ErrorKind::NotFound.into())));
+        assert!(!missing_secondary_dir(666, Err(ErrorKind::PermissionDenied.into())));
+        assert!(!missing_secondary_dir(666, Err(ErrorKind::InvalidData.into())));
+        assert!(!missing_secondary_dir(666, std::fs::symlink_metadata(".")));
+    }
 }

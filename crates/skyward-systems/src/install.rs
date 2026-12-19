@@ -108,11 +108,23 @@ mod sys {
         Ok(skyward_block::mount::space(data()).context("look at the room in the data partition")?.available)
     }
 
+    fn boot_sizes(slot:Slot) -> Result<(u64,u64)> {
+        let size=|name|skyward_block::size_bytes(store::partition(by_name(),name,slot));
+        let boot=size(store::BOOT)?;
+        let init=store::partition(by_name(),store::INIT_BOOT,slot);
+        if init.try_exists()? { return Ok((boot,size(store::INIT_BOOT)?)); }
+        ensure!(!by_name().join("init_boot_a").try_exists()? && !by_name().join("init_boot_b").try_exists()?,
+                "asymmetric init_boot layout");
+        ensure!(skyward_block::boot_param("androidboot.vbmeta.device_state")?.as_deref()==Some("unlocked"),
+                "unified boot requires an unlocked bootloader");
+        Ok((boot,0))
+    }
+
     /// The room for a root, in the data partition as it is now.
     pub fn room_now(slot: Slot) -> Result<u64> {
         let state = state()?;
-        let size = |name: &str| skyward_block::size_bytes(store::partition(by_name(), name, slot));
-        let needed = Store::needed(&state, size(store::BOOT)?, size(store::INIT_BOOT)?);
+        let (boot,init_boot)=boot_sizes(slot)?;
+        let needed = Store::needed(&state, boot,init_boot);
         Ok(room(free()?, needed, skyward_block::size_bytes(by_name().join("super"))?))
     }
 
@@ -265,7 +277,7 @@ mod sys {
         let folder = Path::new(FOLDER);
         fs::create_dir_all(folder).with_context(|| format!("make {}", folder.display()))?;
         if state.store.is_none() {
-            let (boot, init_boot) = (skyward_block::size_bytes(store::partition(by_name(), store::BOOT, slot))?, skyward_block::size_bytes(store::partition(by_name(), store::INIT_BOOT, slot))?);
+            let (boot, init_boot) = boot_sizes(slot)?;
             let area = area::create(&folder.join("store"), Store::size_for(boot, init_boot), &mut |done, total| progress(Step::Allocating { done, total }))?;
             state.store = Some(Store { area, boot, init_boot });
             state.save(path)?;
@@ -277,6 +289,22 @@ mod sys {
             write_root(zip, &root, contents.root, progress)?;
             progress(Step::Finishing);
             let start = Start { id: id.clone(), filesystem: contents.manifest.filesystem.clone(), init: contents.manifest.init.clone(), root: root.clone() };
+            let store=state.store.as_ref().context("missing boot store")?;
+            ensure!((store.boot,store.init_boot)==boot_sizes(slot)?,"slot layout changed");
+            let (set,own_ramdisk)=if store.init_boot==0 {
+                ensure!(contents.boot<=store.boot,"second kernel exceeds boot");
+                let mut raw=Vec::new();
+                zip.by_name(BOOT)?.take(store.boot+1).read_to_end(&mut raw)?;
+                ensure!(raw.len() as u64==contents.boot,"boot size mismatch");
+                let mut extra=Vec::new();
+                if contents.init_boot {
+                    zip.by_name(INIT_BOOT)?.take(store.boot+1).read_to_end(&mut extra)?;
+                    ensure!(!extra.is_empty() && extra.len() as u64<=store.boot,"bad init_boot size");
+                }
+                let (merged,kept)=boot::unified(&raw,&extra,program,&start)?;
+                let set=with_store(&state,|device|store::put(store,device,OTHER,&mut merged.as_slice(),merged.len() as u64,&[]))?;
+                (set,kept)
+            } else {
             let (init_boot, own_ramdisk) = match contents.init_boot {
                 true => {
                     let mut own = Vec::new();
@@ -291,6 +319,8 @@ mod sys {
                 let store = state.store.as_ref().expect("made above");
                 store::put(store, device, OTHER, &mut image, contents.boot, &init_boot)
             })?;
+            (set,own_ramdisk)
+            };
             Ok(System {
                 id: id.clone(),
                 name: contents.manifest.name.clone(),

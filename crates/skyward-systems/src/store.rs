@@ -127,10 +127,13 @@ pub fn check(store: &Store, device: &Path, saved: &Saved) -> Result<()> {
 pub fn init_boot(store: &Store, device: &Path, saved: &Saved) -> Result<Vec<u8>> {
     let mut f = open(device, false)?;
     skyward_block::drop_cache(&f)?;
-    f.seek(SeekFrom::Start(store.offset(saved.entry) + store.boot))?;
-    let mut image = vec![0u8; store.init_boot as usize];
+    let (offset,size,expected)=if store.init_boot==0 {
+        (0,store.boot,&saved.boot)
+    } else {(store.boot,store.init_boot,&saved.init_boot)};
+    f.seek(SeekFrom::Start(store.offset(saved.entry) + offset))?;
+    let mut image = vec![0u8; size as usize];
     f.read_exact(&mut image).with_context(|| format!("read {}", device.display()))?;
-    ensure!(hex::encode(Sha256::digest(&image)) == saved.init_boot, "the store's entry {} holds another init_boot image than was saved", saved.entry);
+    ensure!(&hex::encode(Sha256::digest(&image)) == expected, "the store's entry {} holds another init_boot image than was saved", saved.entry);
     Ok(image)
 }
 
@@ -151,14 +154,16 @@ pub fn held(store: &Store, dir: &Path, slot: Slot) -> Result<Written> {
 pub fn restore(store: &Store, device: &Path, saved: &Saved, dir: &Path, slot: Slot, init_boot: Option<&[u8]>) -> Result<Written> {
     check(store, device, saved)?;
     if let Some(image) = init_boot {
-        ensure!(store.init_boot > 0, "the phone has no init_boot partition for an init_boot image");
-        ensure!(image.len() as u64 <= store.init_boot, "the init_boot image takes {} bytes, more than the {} of the init_boot partition", image.len(), store.init_boot);
+        if store.init_boot==0 {
+            ensure!(saved.entry==OTHER && image.len() as u64 <= store.boot && crate::boot::starts_from_data(image)
+                && !skyward_bootimg::BootImage::parse(image)?.kernel.is_empty(),"invalid unified boot");
+        } else { ensure!(image.len() as u64<=store.init_boot,"oversized init_boot"); }
     }
     let mut from = open(device, false)?;
     let mut sums = Vec::new();
     for ((name, path, len, within), want) in parts(store, dir, slot).into_iter().zip([&saved.boot, &saved.init_boot]) {
         let mut out = open(&path, true)?;
-        let written = match init_boot.filter(|_| name == INIT_BOOT) {
+        let written = match init_boot.filter(|_| name == INIT_BOOT || store.init_boot==0) {
             Some(image) => {
                 let mut padded = image.chain(io::repeat(0).take(len - image.len() as u64));
                 copy(&mut padded, &mut out, len).with_context(|| format!("write {}", path.display()))?

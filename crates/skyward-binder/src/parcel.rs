@@ -5,6 +5,17 @@ use anyhow::{bail, Context, Result};
 /// the recovery's own programs are built from is the recovery copy.
 const HEADER: i32 = i32::from_be_bytes(*b"RECO");
 
+fn call_header() -> i32 {
+    #[cfg(target_os = "android")]
+    {
+        static PLATFORM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PLATFORM.get_or_init(|| std::path::Path::new("/skyward-platform-binder").exists()) {
+            return i32::from_be_bytes(*b"SYST");
+        }
+    }
+    HEADER
+}
+
 /// Strict mode gathers violations rather than acting on them; a caller with
 /// no policy of its own still sets that bit.
 const STRICT_MODE_PENALTY_GATHER: i32 = i32::MIN;
@@ -15,8 +26,8 @@ const UNSET_WORK_SOURCE: i32 = -1;
 /// An object in the sending process, as a transaction carries it to the
 /// process it is sent to, and one of the sending process's own, as it
 /// writes it.
-const BINDER_TYPE_HANDLE: u32 = u32::from_be_bytes([b's', b'h', b'*', 0x85]);
-const BINDER_TYPE_BINDER: u32 = u32::from_be_bytes([b's', b'b', b'*', 0x85]);
+pub(crate) const BINDER_TYPE_HANDLE: u32 = u32::from_be_bytes([b's', b'h', b'*', 0x85]);
+pub(crate) const BINDER_TYPE_BINDER: u32 = u32::from_be_bytes([b's', b'b', b'*', 0x85]);
 
 /// What libbinder says of every object of its own it hands over: that
 /// calls on it may carry file descriptors, and that they run at the
@@ -76,7 +87,7 @@ impl Parcel {
         let mut p = Parcel::default();
         p.i32(STRICT_MODE_PENALTY_GATHER);
         p.i32(UNSET_WORK_SOURCE);
-        p.i32(HEADER);
+        p.i32(call_header());
         p.string(interface);
         p
     }

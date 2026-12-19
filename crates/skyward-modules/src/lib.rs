@@ -23,7 +23,42 @@ pub fn source_dir(source: &str) -> Result<PathBuf> {
 /// comes from the first of `dirs` that holds it, and its dependencies from
 /// that directory's modules.dep; a module the kernel already has counts as
 /// loaded. Returns the files loaded, dependencies first.
+///
+/// Each module is given the settings the kernel's command line and the
+/// source's `modules.options` name for it. Without them a driver that has no
+/// default for a required parameter does not come up: `msm_drm` takes the
+/// panel to drive as `msm_drm.dsi_display0=<node>:<config>`, which the
+/// bootloader puts on the command line, and a display driver loaded without
+/// it probes nothing and leaves the screen dark.
 pub fn load(dirs: &[PathBuf], names: &[String]) -> Result<Vec<PathBuf>> {
+    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let mut options: BTreeMap<String, String> = BTreeMap::new();
+    for (module, option) in modprobe::cmdline_options(&cmdline) {
+        if let Some(module) = modprobe::canonical(&module) {
+            options.entry(module).and_modify(|o| {
+                o.push(' ');
+                o.push_str(&option);
+            }).or_insert(option);
+        }
+    }
+    if dirs.iter().any(|p| p.starts_with("/lib/modules/5.10") || p.starts_with("/lib/modules/6.6")) {
+        let present=fs::read_to_string("/proc/modules").unwrap_or_default().lines()
+            .filter_map(|s|s.split_whitespace().next().map(str::to_owned)).collect();
+        let files=priority_plan(dirs,names,&present)?;
+        for dir in dirs {
+            for line in fs::read_to_string(dir.join("modules.options")).unwrap_or_default().lines() {
+                let mut fields=line.split_whitespace();
+                if fields.next()==Some("options") && let Some(module)=fields.next().and_then(modprobe::canonical) {
+                    options.entry(module).or_insert_with(||fields.collect::<Vec<_>>().join(" "));
+                }
+            }
+        }
+        for path in &files {
+            let k=modprobe::canonical(&path.to_string_lossy()).context("bad module name")?;
+            insmod(path,options.get(&k).map(String::as_str).unwrap_or(""))?;
+        }
+        return Ok(files);
+    }
     let mut loaded = Vec::new();
     for name in names {
         let file = format!("{name}.ko");
@@ -31,12 +66,28 @@ pub fn load(dirs: &[PathBuf], names: &[String]) -> Result<Vec<PathBuf>> {
             .iter()
             .find(|d| d.join(&file).is_file())
             .ok_or_else(|| anyhow!("{file} is in none of {dirs:?}"))?;
+        // A module's settings may also be in the source's own modules.options,
+        // as Android's libmodprobe reads them.
+        for line in fs::read_to_string(dir.join("modules.options")).unwrap_or_default().lines() {
+            let mut args = line.split(' ').filter(|a| !a.is_empty());
+            if args.next() != Some("options") {
+                continue;
+            }
+            let Some(module) = args.next().and_then(modprobe::canonical) else {
+                continue;
+            };
+            let settings = args.collect::<Vec<_>>().join(" ");
+            if !settings.is_empty() {
+                options.entry(module).or_insert(settings);
+            }
+        }
         let graph = parse_dep(dir)?;
         for m in graph.load_order(std::slice::from_ref(&file)) {
             let path = graph
                 .resolve_path(&m)
                 .ok_or_else(|| anyhow!("{m} is listed in {}/modules.dep but missing", dir.display()))?;
-            insmod(&path, "")?;
+            let settings = modprobe::canonical(&m).and_then(|k| options.get(&k).cloned()).unwrap_or_default();
+            insmod(&path, &settings)?;
             loaded.push(path);
         }
     }
@@ -182,4 +233,110 @@ mod tests {
     fn strips_paths_to_basenames() {
         assert_eq!(basename("kernel/drivers/foo/bar.ko"), "bar.ko");
     }
+
+    /// The settings a module is loaded with: the command line's
+    /// `module.option=value` words and the source's `modules.options` lines,
+    /// keyed by the name the kernel knows the module by.
+    fn settings(cmdline: &str, options_file: &str) -> BTreeMap<String, String> {
+        let mut options: BTreeMap<String, String> = BTreeMap::new();
+        for (module, option) in modprobe::cmdline_options(cmdline) {
+            if let Some(module) = modprobe::canonical(&module) {
+                options.entry(module).and_modify(|o| {
+                    o.push(' ');
+                    o.push_str(&option);
+                }).or_insert(option);
+            }
+        }
+        for line in options_file.lines() {
+            let mut args = line.split(' ').filter(|a| !a.is_empty());
+            if args.next() != Some("options") {
+                continue;
+            }
+            let Some(module) = args.next().and_then(modprobe::canonical) else {
+                continue;
+            };
+            let settings = args.collect::<Vec<_>>().join(" ");
+            if !settings.is_empty() {
+                options.entry(module).or_insert(settings);
+            }
+        }
+        options
+    }
+
+    /// marble's own command line, as its bootloader passes it: the display
+    /// driver is told which panel to drive, and without that it drives none.
+    const MARBLE_CMDLINE: &str = "console=ttyMSM0,115200n8 loglevel=6 kpti=0 \
+        msm_drm.dsi_display0=qcom,mdss_dsi_m16t_36_0d_0b_dsc_vid: msm_drm.oled_wp=0000000000000000 \
+        msm_drm.debugpolicy=0x20 rootwait ro init=/init\n";
+
+    #[test]
+    fn a_module_is_given_the_settings_the_command_line_names_for_it() {
+        let s = settings(MARBLE_CMDLINE, "");
+        // All three of msm_drm's settings, joined as the kernel takes them.
+        assert_eq!(
+            s.get("msm_drm").map(String::as_str),
+            Some("dsi_display0=qcom,mdss_dsi_m16t_36_0d_0b_dsc_vid: oled_wp=0000000000000000 debugpolicy=0x20")
+        );
+        // Another module gets none of them.
+        assert!(s.get("dwc3_msm").is_none());
+    }
+
+    #[test]
+    fn modules_options_supplies_settings_the_command_line_does_not() {
+        let s = settings("other.thing=1\n", "options msm_drm debugpolicy=0x20\noptions foo bar=2\n");
+        assert_eq!(s.get("msm_drm").map(String::as_str), Some("debugpolicy=0x20"));
+        assert_eq!(s.get("foo").map(String::as_str), Some("bar=2"));
+    }
+
+    #[test]
+    fn the_command_line_wins_over_modules_options() {
+        let s = settings(MARBLE_CMDLINE, "options msm_drm debugpolicy=0xff\n");
+        // The command line already gave msm_drm its settings, so the file's
+        // line for it is not used.
+        assert_eq!(
+            s.get("msm_drm").map(String::as_str),
+            Some("dsi_display0=qcom,mdss_dsi_m16t_36_0d_0b_dsc_vid: oled_wp=0000000000000000 debugpolicy=0x20")
+        );
+    }
+}
+
+/// Resolve every edge against the first provider, including dependencies of a
+/// module that lives in another partition. Never retry a rejected signature.
+pub fn priority_plan(dirs:&[PathBuf], names:&[String], present:&BTreeSet<String>) -> Result<Vec<PathBuf>> {
+    let mut map=BTreeMap::new();
+    let mut graph=ModuleGraph::default();
+    for dir in dirs {
+        if !dir.is_dir() {continue}
+        let deps=if dir.join("modules.dep").is_file(){parse_dep(dir)?.deps}else{BTreeMap::new()};
+        for e in fs::read_dir(dir)? {
+            let e=e?;
+            let Ok(n)=e.file_name().into_string() else {continue};
+            if !n.ends_with(".ko") || !e.file_type()?.is_file(){continue}
+            let Some(key)=modprobe::canonical(&n) else {continue};
+            if map.contains_key(&key){continue}
+            map.insert(key.clone(),e.path());
+            let ds=deps.get(&n).into_iter().flatten().filter_map(|x|modprobe::canonical(x)).collect();
+            graph.deps.insert(key,ds);
+        }
+    }
+    for name in present {graph.deps.remove(name);}
+    let ask:Vec<_>=names.iter().filter_map(|n|modprobe::canonical(n)).collect();
+    if ask.is_empty() {return Ok(Vec::new())}
+    graph.load_order(&ask).into_iter().filter(|m|!present.contains(m))
+        .map(|m|map.get(&m).cloned().with_context(||format!("missing module {m} in {dirs:?}"))).collect()
+}
+
+#[test]
+fn marble_priority_and_missing_module_fallback() {
+    let temp=tempfile::tempdir().unwrap();
+    let dirs:Vec<_>=["vendor_boot","vendor_dlkm","static"].map(|d|temp.path().join(d)).to_vec();
+    for d in &dirs {fs::create_dir(d).unwrap();fs::write(d.join("modules.dep"),"").unwrap();}
+    for (i,n) in [(0,"bus"),(1,"drm"),(1,"bus"),(2,"touch"),(2,"drm"),(2,"bus")] {fs::write(dirs[i].join(format!("{n}.ko")),[]).unwrap();}
+    fs::write(dirs[1].join("modules.dep"),"drm.ko: bus.ko\n").unwrap();
+    fs::write(dirs[2].join("modules.dep"),"touch.ko: drm.ko\n").unwrap();
+    let want=["touch".to_string()];
+    assert_eq!(priority_plan(&dirs,&want,&BTreeSet::new()).unwrap(),[dirs[0].join("bus.ko"),dirs[1].join("drm.ko"),dirs[2].join("touch.ko")]);
+    assert_eq!(priority_plan(&dirs[1..],&want,&BTreeSet::new()).unwrap()[0],dirs[1].join("bus.ko"));
+    assert!(priority_plan(&dirs[..2],&want,&BTreeSet::new()).is_err());
+    assert!(priority_plan(&dirs[..2],&want,&BTreeSet::from(["touch".into()])).unwrap().is_empty());
 }

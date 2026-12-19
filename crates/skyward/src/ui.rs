@@ -74,14 +74,14 @@ const REST: Duration = Duration::from_secs(5);
 
 /// Where logs saved to the temporary folder go, in the recovery service's
 /// own folder, and where in internal storage the others do.
-const TMP_LOGS: &str = "/skyward/run/logs";
+const TMP_LOGS: &str = "/metadata/ota/skyward/run/logs";
 const STORAGE_LOGS: &str = "Skyward/logs";
 
 /// The folder of internal storage the system saves its own screenshots in,
 /// which the gallery shows as its screenshots, and where in the recovery
 /// service's own folder a screenshot waits for internal storage to open.
 const SCREENSHOTS: &str = "DCIM/Screenshots";
-const HELD_SCREENSHOTS: &str = "/skyward/run/screenshots";
+const HELD_SCREENSHOTS: &str = "/metadata/ota/skyward/run/screenshots";
 
 /// The panel backlight under /sys/class/backlight.
 struct Backlight {
@@ -93,7 +93,7 @@ struct Backlight {
 }
 
 impl Backlight {
-    fn open() -> Result<Self> {
+    fn open(marble: bool) -> Result<Self> {
         let mut dirs: Vec<PathBuf> = fs::read_dir("/sys/class/backlight")
             .context("read /sys/class/backlight")?
             .map(|e| e.map(|e| e.path()))
@@ -113,7 +113,15 @@ impl Backlight {
                 .parse()
                 .with_context(|| format!("parse {name}"))
         };
-        let top = normal_max(read("max_brightness")?)?;
+        let max=read("max_brightness")?;
+        let top=match normal_max(max,marble) {
+            Ok(top)=>top,
+            Err(e) if marble && max>0 => {
+                let _=skyward_sys::kmsg(&format!("panel DT unavailable, using conservative brightness limit: {e:#}"));
+                (max/2).max(1)
+            }
+            Err(e)=>return Err(e),
+        };
         let level = read("brightness")?;
         Ok(Backlight { path: dir.join("brightness"), top, level })
     }
@@ -150,7 +158,8 @@ const NORMAL_MAX: [(&str, &str); 3] = [
 /// Above it the panel runs in high brightness mode, which the stock system
 /// keeps for strong sunlight and its slider does not reach. The panel the
 /// display driver booted with gives that maximum in the device tree.
-fn normal_max(max: u32) -> Result<u32> {
+fn normal_max(max: u32, marble: bool) -> Result<u32> {
+    ensure!(max > 0, "the backlight reports no usable brightness range");
     let param = "/sys/module/msm_drm/parameters/dsi_display0";
     let boot = fs::read_to_string(param).with_context(|| format!("read {param}"))?;
     // The panel's node, then its configuration after a colon, as in
@@ -171,10 +180,13 @@ fn normal_max(max: u32) -> Result<u32> {
         let cell: [u8; 4] = bytes.as_slice().try_into().map_err(|_| anyhow!("{} is not one cell", path.display()))?;
         Ok(u32::from_be_bytes(cell))
     };
-    let (normal, full) = NORMAL_MAX
-        .iter()
-        .find(|(normal, _)| node.join(normal).exists())
-        .with_context(|| format!("panel {name} gives its normal maximum as none of {NORMAL_MAX:?}"))?;
+    let Some((normal, full)) = NORMAL_MAX.iter().find(|(normal, _)| node.join(normal).exists()) else {
+        ensure!(marble, "panel {name} gives no supported normal maximum");
+        let normal = cell("qcom,mdss-brightness-max-level")?;
+        let hardware = cell("qcom,mdss-dsi-bl-max-level")?;
+        ensure!(normal > 0 && hardware > 0, "panel {name} gives an empty brightness range");
+        return Ok(max.min(normal).min(hardware));
+    };
     let (normal, full) = (cell(normal)?, cell(full)?);
     ensure!(normal > 0 && normal <= full, "panel {name}: normal maximum {normal} out of {full}");
     Ok((f64::from(max) * f64::from(normal) / f64::from(full)).round() as u32)
@@ -309,13 +321,17 @@ fn read_details(cfg: &DeviceConfig, info: &mut skyward_info::DeviceInfo, told: &
 }
 
 /// How far a computer has the USB port, as the port's controller tells.
+/// The controller may not have a state file — its gadget is not set up
+/// until the port is asked for adb — so an unreadable state means the
+/// port is not connected rather than a failure.
 fn usb_link() -> Result<UsbLink> {
     let controller = skyward_sys::prop("sys.usb.controller").context("init names no USB controller")?;
     let path = Path::new("/sys/class/udc").join(controller).join("state");
-    let state = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    let state = fs::read_to_string(&path).unwrap_or_default();
     Ok(match state.trim() {
         "configured" => UsbLink::Connected,
         "not attached" => UsbLink::Unplugged,
+        "" => UsbLink::Unplugged,
         _ => UsbLink::Connecting,
     })
 }
@@ -423,7 +439,7 @@ fn export_logs(logs: &[Log], device: &str, into: &Path, zone: &TimeZone) -> Resu
     for log in logs {
         match log {
             Log::Recovery => {
-                save(Path::new("recovery.log"), &fs::read(skyward_sys::LOG).with_context(|| format!("read {}", skyward_sys::LOG))?)?;
+                save(Path::new("recovery.log"), &fs::read(skyward_sys::LIVE_LOG).with_context(|| format!("read {}", skyward_sys::LIVE_LOG))?)?;
                 for (name, path) in [("update_engine.log", skyward_install::ENGINE_LOG), ("install-script.log", skyward_install::SCRIPT_LOG)] {
                     match fs::read(path) {
                         Ok(log) => save(Path::new(name), &log)?,
@@ -1425,7 +1441,22 @@ impl<'a> Pages<'a> {
             skyward_info::DeviceInfo::of_config(cfg, battery)
         });
         let fonts = Fonts::load(font, 0, mono)?;
-        let mut surface = KmsSurface::open("/dev/dri/card0")?;
+        // Opening the panel is what everything else waits on, and a panel that
+        // does not open leaves the phone dark with no way to ask it why. Say
+        // what the display looks like first, so the reason survives in the
+        // kernel log even though the recovery cannot show it.
+        for node in ["/dev/dri/card0", "/dev/dri"] {
+            match std::fs::metadata(node) {
+                Ok(m) => {
+                    use std::os::unix::fs::MetadataExt;
+                    skyward_sys::kmsg(&format!("{node}: mode {:o}, uid {}, gid {}", m.mode(), m.uid(), m.gid()))?;
+                }
+                Err(e) => skyward_sys::kmsg(&format!("{node} cannot be read: {e}"))?,
+            }
+        }
+        let mut surface = KmsSurface::open("/dev/dri/card0").inspect_err(|e| {
+            let _ = skyward_sys::kmsg(&format!("the panel did not open: {e:#}"));
+        })?;
         let (w, h) = surface.size();
         // A touch controller that follows the panel wakes as the panel goes
         // from rest to running, and at no other time. The recovery service
@@ -1450,7 +1481,7 @@ impl<'a> Pages<'a> {
                 None
             }
         };
-        let backlight = match Backlight::open() {
+        let backlight = match Backlight::open(cfg.device.codename == "marble") {
             Ok(backlight) => Some(backlight),
             Err(e) => {
                 skyward_sys::kmsg(&format!("the backlight did not open, and the panel stays as bright as it is: {e:#}"))?;
@@ -1571,7 +1602,10 @@ impl<'a> Pages<'a> {
         let by_name = Path::new(skyward_block::BY_NAME);
         let both = |base: &str| -> Result<bool> { Ok(by_name.join(format!("{base}_a")).try_exists()? && by_name.join(format!("{base}_b")).try_exists()?) };
         app.state.recovery_partitions = both("recovery")?;
-        app.state.dual_boot = app.state.recovery_partitions && both("boot")? && both("init_boot")?;
+        let unified = cfg.device.codename=="marble"
+            && !by_name.join("init_boot_a").try_exists()? && !by_name.join("init_boot_b").try_exists()?
+            && skyward_block::boot_param("androidboot.vbmeta.device_state")?.as_deref()==Some("unlocked");
+        app.state.dual_boot = app.state.recovery_partitions && both("boot")? && (both("init_boot")? || unified);
         // The second system's work; the systems are read at once, for the home
         // page to name the one that starts, once a switch cut off before is
         // finished.
@@ -1786,7 +1820,7 @@ impl<'a> Pages<'a> {
         // it is left.
         if let Some(w) = &cfg.wlan {
             self.app.state.wlan = Some(Wlan::default());
-            let modules = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
+            let modules = crate::module_folders(cfg)?;
             let libraries = secure::libraries().unwrap_or_else(|e| {
                 let _ = skyward_sys::kmsg(&format!("the vendor interface's libraries are not open: {e:#}"));
                 None
@@ -1895,16 +1929,22 @@ impl<'a> Pages<'a> {
 
     /// One click of the motor, as strong as the settings say.
     fn click(&mut self) -> Result<()> {
-        if let Some(h) = &mut self.haptics {
-            h.click(self.app.state.vibration)?;
+        if let Some(h) = &mut self.haptics
+            && let Err(e) = h.click(self.app.state.vibration)
+        {
+            let _ = skyward_sys::kmsg(&format!("haptics click failed: {e:#}"));
+            self.haptics = None;
         }
         Ok(())
     }
 
     /// The motor's ticks of the screen going off.
     fn ticks(&mut self) -> Result<()> {
-        if let Some(h) = &mut self.haptics {
-            h.ticks()?;
+        if let Some(h) = &mut self.haptics
+            && let Err(e) = h.ticks()
+        {
+            let _ = skyward_sys::kmsg(&format!("haptics ticks failed: {e:#}"));
+            self.haptics = None;
         }
         Ok(())
     }
@@ -2810,6 +2850,10 @@ impl Pages<'_> {
                         self.app.frame(&self.fonts, &self.info);
                     }
                     self.app.touch(t, &self.fonts, at)
+                }
+                Incoming::Input(Event::Wake) => {
+                    if !self.app.display_on() { self.app.wake(now); }
+                    Vec::new()
                 }
                 Incoming::Input(Event::Key(k, true)) => self.app.key(k, now),
                 Incoming::Input(Event::Key(k, false)) => self.app.key_up(k, now),

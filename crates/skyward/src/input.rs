@@ -10,9 +10,10 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub enum Event {
+    Wake,
     /// A touch and when the panel reported it, on [`monotonic_ms`]'s clock.
     Touch(Touch, u64),
     /// A button going down, or coming back up.
@@ -36,7 +37,7 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-const KEYS: [KeyCode; 4] = [KeyCode::KEY_POWER, KeyCode::KEY_VOLUMEUP, KeyCode::KEY_VOLUMEDOWN, KeyCode::KEY_BACK];
+const KEYS: [KeyCode; 5] = [KeyCode::KEY_WAKEUP, KeyCode::KEY_POWER, KeyCode::KEY_VOLUMEUP, KeyCode::KEY_VOLUMEDOWN, KeyCode::KEY_BACK];
 
 fn key_of(code: KeyCode) -> Option<Key> {
     match code {
@@ -147,6 +148,7 @@ impl Panel {
                     out.extend(self.slots.report(place).into_iter().map(|touch| Event::Touch(touch, at)));
                 }
                 _ if self.dropped => {}
+                EventSummary::Key(_,KeyCode::KEY_WAKEUP,1) => out.push(Event::Wake),
                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_SLOT, v) => self.slots.select(v as usize),
                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_TRACKING_ID, v) => self.slots.contact(v),
                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_POSITION_X, v) => self.slots.x(v),
@@ -182,6 +184,16 @@ impl Inputs {
             return Err(io::Error::last_os_error()).context("create inotify instance");
         }
         let watch = unsafe { OwnedFd::from_raw_fd(fd) };
+        // The directory has to be there before it can be watched, and a
+        // recovery's ueventd makes it only when it first sees a device of
+        // that subsystem — which it cannot, for a touchscreen whose driver
+        // the recovery loads itself. Make it, so that the watch outlives the
+        // driver's own probe: the node appears under a directory already
+        // being watched, and the touchscreen is taken in the moment it does.
+        let at = Path::new("/dev/input");
+        if !at.is_dir() {
+            std::fs::create_dir_all(at).with_context(|| format!("make {}", at.display()))?;
+        }
         let dir = CString::new("/dev/input")?;
         // IN_ATTRIB too: ueventd sets a node's owner and mode right after
         // creating it, and the node may only open once that is done.
@@ -225,9 +237,16 @@ impl Inputs {
             if direct && mt && self.panel.is_none() {
                 self.wakeful.add(dev.as_raw_fd())?;
                 self.panel = Some(Panel::new(path, dev)?);
+                // What the device description tells the touchscreen is a
+                // refinement of how it reports, not what makes it report: a
+                // driver that has no such file still sends its touches. Say
+                // so and keep the panel, rather than losing touch entirely
+                // over a setting it does not offer.
                 for w in &self.touch_writes {
-                    fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
-                    skyward_sys::kmsg(&format!("wrote {} to {} for the touchscreen", w.value, w.path))?;
+                    match fs::write(&w.path, &w.value) {
+                        Ok(()) => skyward_sys::kmsg(&format!("wrote {} to {} for the touchscreen", w.value, w.path))?,
+                        Err(e) => skyward_sys::kmsg(&format!("{} was not written to {}: {e}", w.value, w.path))?,
+                    }
                 }
             } else if keys {
                 set_nonblocking(dev.as_raw_fd()).context("make buttons non-blocking")?;
@@ -294,6 +313,10 @@ impl Inputs {
                     // The kernel's own repeats of a key held are left out;
                     // the UI times its own.
                     for e in events {
+                        if matches!(e.destructure(),EventSummary::Key(_,KeyCode::KEY_WAKEUP,1)) {
+                            out.push(Event::Wake);
+                            continue;
+                        }
                         if let EventSummary::Key(_, code, value @ (0 | 1)) = e.destructure()
                             && let Some(k) = key_of(code)
                         {

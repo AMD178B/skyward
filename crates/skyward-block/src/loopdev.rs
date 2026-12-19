@@ -15,6 +15,7 @@ mod android {
 
     const GET_FREE: u32 = 0x4C82;
     const CONFIGURE: u32 = 0x4C0A;
+    const CLEAR_FD: u32 = 0x4C01;
 
     /// The device only ever reads. It stays pointed at the file until the
     /// recovery ends, which is as long as anything mounted from it lasts.
@@ -52,6 +53,12 @@ mod android {
     /// is unmounted.
     pub fn attach(file: &Path, offset: u64, length: u64) -> Result<PathBuf> {
         let backing = File::open(file).with_context(|| format!("open {}", file.display()))?;
+        attach_file(&backing, offset, length)
+            .with_context(|| format!("attach {}", file.display()))
+    }
+
+    /// Attach an open file. The loop device keeps its own reference to it.
+    pub fn attach_file(backing: &File, offset: u64, length: u64) -> Result<PathBuf> {
         let control = File::open(CONTROL).with_context(|| format!("open {CONTROL}"))?;
         let number = unsafe { libc::ioctl(control.as_raw_fd(), GET_FREE as libc::Ioctl) };
         if number < 0 {
@@ -69,9 +76,20 @@ mod android {
         config.info.size_limit = length;
         config.info.flags = READ_ONLY;
         if unsafe { libc::ioctl(device.as_raw_fd(), CONFIGURE as libc::Ioctl, &mut config) } < 0 {
-            return Err(std::io::Error::last_os_error()).with_context(|| format!("point {} at {}", path.display(), file.display()));
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("configure loop device {}", path.display()));
         }
         Ok(path)
+    }
+
+    /// Release a loop device after a failed mount.
+    pub fn detach(path: &Path) -> Result<()> {
+        let device = File::options().read(true).write(true).open(path)
+            .with_context(|| format!("open {}", path.display()))?;
+        if unsafe { libc::ioctl(device.as_raw_fd(), CLEAR_FD as libc::Ioctl, 0) } < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("release {}", path.display()));
+        }
+        Ok(())
     }
 
     /// Where the kernel put the loop device it just handed out: Android

@@ -286,6 +286,11 @@ impl App {
                 self.state.script_output.clear();
             }
             Event::Print(line) => {
+                if self.display_on {
+                    self.stir(now);
+                } else {
+                    self.wake(now);
+                }
                 let shown = &mut self.state.script_output;
                 if shown.len() == SCRIPT_LINES {
                     shown.remove(0);
@@ -670,6 +675,12 @@ mod tests {
         app.key(Key::Back, 1000);
         assert_eq!(app.screen(), Screen::Installing, "a script running keeps the page");
         assert_eq!(app.deadline(1000), Some(1000 + TOAST_MS), "it says why");
+        for key in [Key::VolumeUp, Key::VolumeDown, Key::Power] {
+            assert!(app.key(key, 3000).is_empty());
+            assert!(app.key_up(key, 3010).is_empty());
+        }
+        assert!(app.display_on(), "the package's menu stays visible after power");
+        assert_eq!(app.screen(), Screen::Installing);
         app.install(Event::Finished(Outcome::Ran { wipe_cache: false }), 1000);
         assert_eq!(app.state.install, Install::Finished { outcome: Outcome::Ran { wipe_cache: false }, damage: None });
         let fr = app.frame(&f, &i);

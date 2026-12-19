@@ -515,9 +515,10 @@ pub fn about(cx: &Ctx) -> Frame {
     // The page is drawn whole, under the field: laid out first to learn
     // how tall it comes to, then drawn that tall.
     let (_, _, bottom) = about_cards(cx, &mut Canvas::band(m.w, m.h * 3, 0..0, 0..0, Rgba { r: 0, g: 0, b: 0, a: 0 }));
-    let mut c = Canvas::new(m.w, fitted(t, bottom));
+    let inset = if cx.info.codename == "marble" { m.dp(48.0) } else { 0.0 };
+    let mut c = Canvas::new(m.w, fitted(t, bottom + inset));
     let (out, summary_top, bottom) = about_cards(cx, &mut c);
-    let canvas = fit(c, t, bottom);
+    let canvas = fit(c, t, bottom + inset);
     let art = HeroArt {
         wordmark: widgets::wordmark(t, f, "Skyward", m.dp(233.7), m.dp(37.8)),
         version: widgets::version_line(t, f, VERSION),
@@ -544,7 +545,8 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
     // The storage leads on to all the specs; where it is not known, the
     // model does.
     let storage = i.storage.as_ref().map(|s| fmt::storage_used(s).unwrap_or_else(|| fmt::capacity(s.total)));
-    let mut facts = vec![Fact { title: l.pick(texts::specs::MODEL), value: i.model.clone(), link: storage.is_none() }];
+    let mut facts = vec![Fact { title: if i.regulatory.is_some() { l.among("认证型号", "認證型號", "Model number") } else { l.pick(texts::specs::MODEL) },
+        value: i.regulatory.as_ref().unwrap_or(&i.model).clone(), link: storage.is_none() }];
     if let Some(storage) = storage {
         facts.push(Fact { title: l.pick(texts::specs::STORAGE), value: storage, link: true });
     }
@@ -554,6 +556,9 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
     }
     if let Some(r) = &i.android {
         facts.push(Fact { title: l.pick(texts::specs::ANDROID_VERSION), value: r.clone(), link: false });
+    }
+    if let Some(maintainer) = &i.maintainer {
+        facts.push(Fact { title: l.among("本版适配", "本版移植", "Maintainer"), value: maintainer.clone(), link: false });
     }
     let summary = widgets::facts(c, t, f, m.dp(490.7), &facts, &tone);
     out.push(Hit { rect: summary.rows[link], action: Action::Open(Screen::Specs) });
@@ -569,7 +574,7 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
         specs.push((l.pick(texts::specs::BATTERY_CAPACITY), fmt::mah(design)));
     }
     if let Some(d) = i.screen {
-        specs.push((l.pick(texts::specs::SCREEN_SIZE), fmt::inches(d)));
+        specs.push((l.pick(texts::specs::SCREEN_SIZE), if i.codename == "marble" { format!("{d} {}", l.among("英寸", "英寸", "in")) } else { fmt::inches(d) }));
     }
     if let Some(p) = i.panel {
         specs.push((l.pick(texts::specs::RESOLUTION), fmt::panel(p)));
@@ -590,6 +595,9 @@ pub fn specs(cx: &Ctx) -> Frame {
     let top = t.m.dp(188.0);
 
     let mut grid = vec![Spec { icon: Outline::Phone, label: l.pick(texts::specs::MODEL), value: fmt::model_lines(&i.model) }];
+    if let Some(id) = &i.regulatory {
+        grid.push(Spec { icon: Outline::Phone, label: l.among("认证型号", "認證型號", "Model number"), value: id.clone() });
+    }
     if let Some(design) = i.battery.as_ref().and_then(|b| b.design) {
         grid.push(Spec { icon: Outline::Battery, label: l.pick(texts::specs::BATTERY_CAPACITY), value: fmt::mah(design) });
     }
@@ -608,7 +616,7 @@ pub fn specs(cx: &Ctx) -> Frame {
         grid.push(Spec { icon: Outline::Resolution, label: l.pick(texts::specs::RESOLUTION), value: fmt::panel(p) });
     }
     if let Some(d) = i.screen {
-        grid.push(Spec { icon: Outline::Screen, label: l.pick(texts::specs::SCREEN_SIZE), value: fmt::inches(d) });
+        grid.push(Spec { icon: Outline::Screen, label: l.pick(texts::specs::SCREEN_SIZE), value: if i.codename == "marble" { format!("{d} {}", l.among("英寸", "英寸", "in")) } else { fmt::inches(d) } });
     }
     if let Some(storage) = &i.storage {
         grid.push(Spec { icon: Outline::Storage, label: l.pick(texts::specs::STORAGE_CAPACITY), value: fmt::capacity(storage.total) });

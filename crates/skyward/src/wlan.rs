@@ -32,11 +32,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const FIRMWARE: &str = "/etc/firmware";
 
 /// Where a partition a firmware file is read from is mounted meanwhile.
-const PARTITIONS: &str = "/skyward/wlan";
+const PARTITIONS: &str = "/metadata/ota/skyward/wlan";
 
-/// The supplicant's settings, and the folder of its control socket, in the
-/// recovery service's own folder.
-const HOME: &str = "/skyward/run/supplicant";
+/// The Android supplicant drops to the Wi-Fi UID before opening its
+/// config and binding the socket. Keep these transient files under /dev
+/// so that process can traverse the path without opening the OTA state.
+const HOME: &str = "/dev/skyward-wlan";
 
 /// The user the supplicant takes on as it starts, who has to be able to
 /// make its socket.
@@ -842,7 +843,7 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()
         .with_context(|| format!("start {}", cfg.supplicant))?;
     let until = Instant::now() + SOCKET_WAIT;

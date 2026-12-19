@@ -5,7 +5,19 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// Where the phone's own partitions keep the table.
-pub const FILES: [&str; 2] = ["/vendor/etc/fstab.qcom", "/odm/etc/fstab.qcom"];
+///
+/// A running system's table is on its vendor or odm partition; a recovery
+/// carries its own table in the ramdisk, at `/system/etc/recovery.fstab`.
+/// A phone whose recovery ramdisk holds only that one — marble among them,
+/// with neither `/vendor/etc/fstab.qcom` nor `/odm/etc/fstab.qcom` — would
+/// otherwise have no table at all, and every partition the recovery names
+/// would fail to mount, the metadata partition among them.
+pub const FILES: [&str; 4] = [
+    "/vendor/etc/fstab.qcom",
+    "/odm/etc/fstab.qcom",
+    "/system/etc/recovery.fstab",
+    "/first_stage_ramdisk/system/etc/recovery.fstab",
+];
 
 /// One filesystem the phone knows about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +129,21 @@ pub fn mount(name: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A recovery carries its own table in the ramdisk. marble's has
+    /// `/system/etc/recovery.fstab` and neither of the two a running system
+    /// keeps, so without that path the recovery would have no table at all
+    /// and could mount nothing, the metadata partition among them.
+    #[test]
+    fn a_recoverys_own_table_is_read_as_well() {
+        assert!(FILES.contains(&"/vendor/etc/fstab.qcom"));
+        assert!(FILES.contains(&"/system/etc/recovery.fstab"));
+        let table = "/dev/block/bootdevice/by-name/metadata /metadata ext4 noatime,nosuid,nodev wait,check,formattable\n";
+        let read = entries(table);
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].mount_point, "/metadata");
+        assert_eq!(read[0].filesystem, "ext4");
+    }
 
     const TABLE: &str = "\
 # a comment

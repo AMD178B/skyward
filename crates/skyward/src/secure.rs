@@ -2,9 +2,11 @@
 //! recovery: the libraries their partitions were built against, and a
 //! service directory that knows the phone describes them.
 
+use crate::apex_fs::ApexFs;
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -90,10 +92,7 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
     // installed system's programs are loaded by the installed system's
     // loader rather than by the older one a recovery carries.
     let loader = Path::new(EARLY_LOADER);
-    let from = bundle(RUNTIME_BUNDLE)?
-        .map(|at| at.join(BUNDLE_LOADER))
-        .filter(|p| p.is_file())
-        .with_context(|| format!("the installed system carries no {RUNTIME_BUNDLE}, which holds the loader its own programs ask for"))?;
+    let from = prepare_runtime()?;
     let dir = loader.parent().expect("the loader is in a directory");
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
     // Made under the recovery's own umask the folder is root's alone, and
@@ -101,10 +100,13 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
     // scripts name: as the system's own folder is, it is open to all.
     fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .with_context(|| format!("open {} to every user", dir.display()))?;
-    if loader.exists() {
-        fs::remove_file(loader).with_context(|| format!("take away {}", loader.display()))?;
+    if fs::read_link(loader).ok().as_ref() != Some(&from) {
+        if loader.symlink_metadata().is_ok() {
+            fs::remove_file(loader).with_context(|| format!("take away {}", loader.display()))?;
+        }
+        std::os::unix::fs::symlink(&from, loader)
+            .with_context(|| format!("point {} at {}", loader.display(), from.display()))?;
     }
-    std::os::unix::fs::symlink(&from, loader).with_context(|| format!("point {} at {}", loader.display(), from.display()))?;
     let driver = Path::new(HARDWARE_DRIVER);
     if !driver.exists() {
         std::os::unix::fs::symlink(HARDWARE_DRIVER_NODE, driver)
@@ -125,6 +127,10 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
     fs::set_permissions(RECOVERY_LABELS, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .with_context(|| format!("open {RECOVERY_LABELS} to every user"))?;
     fs::copy(from, &into).with_context(|| format!("copy {} to {}", from.display(), into.display()))?;
+    let manifest_dir = Path::new(RECOVERY_MANIFEST).parent().expect("the manifest is in a directory");
+    fs::create_dir_all(manifest_dir).with_context(|| format!("make {}", manifest_dir.display()))?;
+    fs::set_permissions(manifest_dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .with_context(|| format!("open {} to the hardware directory", manifest_dir.display()))?;
     fs::write(RECOVERY_MANIFEST, describe_hardware(wanted)?).with_context(|| format!("write {RECOVERY_MANIFEST}"))?;
     fs::set_permissions(RECOVERY_MANIFEST, std::os::unix::fs::PermissionsExt::from_mode(0o644))
         .with_context(|| format!("let every user read {RECOVERY_MANIFEST}"))?;
@@ -166,6 +172,16 @@ pub fn libraries() -> Result<Option<PathBuf>> {
 /// Open the bundle of this name where it lies, and give where it is. A
 /// bundle the phone does not carry gives nothing; one already open is left
 /// as it is.
+pub fn prepare_runtime() -> Result<PathBuf> {
+    let root = bundle(RUNTIME_BUNDLE)?
+        .context("the installed system carries no uncompressed com.android.runtime APEX")?;
+    let loader = root.join(BUNDLE_LOADER);
+    for file in ["bin/linker64", "lib64/bionic/libc.so", "lib64/bionic/libm.so", "lib64/bionic/libdl.so"] {
+        ensure!(root.join(file).is_file(), "runtime APEX has no {file}");
+    }
+    Ok(loader)
+}
+
 fn bundle(name: &str) -> Result<Option<PathBuf>> {
     let at = Path::new(BUNDLE_MOUNT).join(name);
     if skyward_block::mount::is_mount_point(&at)? {
@@ -174,23 +190,57 @@ fn bundle(name: &str) -> Result<Option<PathBuf>> {
     let Some(file) = BUNDLE_DIRS.iter().map(|d| Path::new(d).join(format!("{name}.apex"))).find(|p| p.is_file()) else {
         return Ok(None);
     };
-    let (offset, length) = image(&file)?;
-    let device = skyward_block::loopdev::attach(&file, offset, length)?;
+    let (offset, length, fs) = image(&file, name == RUNTIME_BUNDLE)?;
     fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
-    skyward_block::mount::mount_ro(&device, &at)?;
+    let device = if Path::new("/skyward-platform-binder").exists() {
+        // A loop over a file on the installed system pins that mount even
+        // when no userspace process has the archive open. Keep the payload
+        // on recovery's tmpfs so OTA can unmount the source partition.
+        let mut source = fs::File::open(&file)?;
+        source.seek(SeekFrom::Start(offset))?;
+        let mut image = tempfile::tempfile_in("/tmp").context("create APEX backing file in RAM")?;
+        let copied = io::copy(&mut source.take(length), &mut image)
+            .with_context(|| format!("copy {} to RAM", file.display()))?;
+        ensure!(copied == length, "APEX payload is truncated: {}", file.display());
+        let device = skyward_block::loopdev::attach_file(&image, 0, length)?;
+        let _ = skyward_sys::kmsg(&format!("APEX {name} uses a {length}-byte RAM backing file"));
+        device
+    } else {
+        skyward_block::loopdev::attach(&file, offset, length)?
+    };
+    let mounted = if let Some(fs) = fs {
+        let (filesystem, options) = fs.mount_args();
+        let options = options.iter().map(|&option| option.into()).collect::<Vec<_>>();
+        skyward_block::mount::mount(&device, &at, filesystem, &options)
+    } else {
+        skyward_block::mount::mount_ro(&device, &at).map(|_| ())
+    };
+    if let Err(error) = mounted {
+        if let Err(cleanup) = skyward_block::loopdev::detach(&device) {
+            let _ = skyward_sys::kmsg(&format!("detach failed APEX loop {}: {cleanup:#}", device.display()));
+        }
+        return Err(error).with_context(|| format!("mount installed APEX {}", file.display()));
+    }
+    skyward_sys::kmsg(&format!("mounted {} read-only at {}", file.display(), at.display()))?;
     Ok(Some(at))
 }
 
 /// Where the filesystem lies inside a bundle.
-fn image(file: &Path) -> Result<(u64, u64)> {
+fn image(file: &Path, probe: bool) -> Result<(u64, u64, Option<ApexFs>)> {
     let f = fs::File::open(file).with_context(|| format!("open {}", file.display()))?;
     let mut bundle = zip::ZipArchive::new(f).with_context(|| format!("read what is in {}", file.display()))?;
-    let entry = bundle.by_name(BUNDLE_IMAGE).with_context(|| format!("{} holds no {BUNDLE_IMAGE}", file.display()))?;
+    let mut entry = bundle.by_name(BUNDLE_IMAGE).with_context(|| format!("{} holds no {BUNDLE_IMAGE}", file.display()))?;
     if entry.compression() != zip::CompressionMethod::Stored {
         anyhow::bail!("{} keeps its {BUNDLE_IMAGE} packed, which cannot be opened where it lies", file.display());
     }
     let start = entry.data_start().with_context(|| format!("{BUNDLE_IMAGE} in {} says where it is not", file.display()))?;
-    Ok((start, entry.size()))
+    let length = entry.size();
+    let fs = if probe {
+        Some(ApexFs::detect(&mut entry).with_context(|| format!("detect APEX payload in {}", file.display()))?)
+    } else {
+        None
+    };
+    Ok((start, length, fs))
 }
 
 /// Tell the phone's service directory of the services in `wanted`, which
@@ -202,7 +252,7 @@ fn image(file: &Path) -> Result<(u64, u64)> {
 /// description of one program or in the one a whole partition shares, and
 /// the directory reads the whole of its description directory at once, so
 /// that one file it cannot make sense of leaves it describing nothing.
-pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
+pub fn publish_descriptions(wanted: &[String], start_directory: bool) -> Result<()> {
     let into = Path::new(RECOVERY_DESCRIPTIONS);
     fs::create_dir_all(into).with_context(|| format!("make {}", into.display()))?;
     // Both directories read these as the users their init scripts name,
@@ -228,6 +278,23 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
     fs::write(&to, skyward_programs::description::offering(&untold)?).with_context(|| format!("write {}", to.display()))?;
     fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o644)).with_context(|| format!("let every user read {}", to.display()))?;
     let rewritten = say_framework(into)?;
+    if start_directory && !crate::services::reachable() {
+        let labels = Path::new(RECOVERY_LABELS).join("plat_service_contexts");
+        let installed = Path::new("/mnt/system/system/etc/selinux/plat_service_contexts");
+        fs::copy(installed, &labels).with_context(|| format!("copy {} to {}", installed.display(), labels.display()))?;
+        let active = fs::read_to_string("/linkerconfig/ld.config.txt");
+        let configured = active.as_ref().is_ok_and(|text| text.contains("[skyward_services]"));
+        skyward_sys::kmsg(&format!("Marble active linker config: readable={}, service paths={configured}", active.is_ok()))?;
+        let hardware = start_hardware_directory();
+        let aidl = skyward_sys::set_prop("ctl.start", DIRECTORY_SERVICE)
+            .context("start the installed service directory through init")
+            .and_then(|_| answering_again(None));
+        skyward_sys::kmsg(&format!("AIDL directory: {}; HIDL directory: {}",
+            directory_state(DIRECTORY_SERVICE), directory_state("hwservicemanager")))?;
+        aidl?;
+        hardware?;
+        return Ok(());
+    }
     // The directory reads the descriptions once and keeps to them, so one
     // that read them before these were written has to start again to see
     // these. One an earlier run of the recovery service had start again
@@ -248,7 +315,7 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
         // those services again, as the installed system's init does
         // whenever its directory restarts.
         let registered = registered()?;
-        let was = crate::services::running(DIRECTORY_PROGRAM);
+        let was = directory_pid();
         skyward_sys::set_prop("ctl.restart", DIRECTORY_SERVICE).context("have the service directory start again")?;
         answering_again(was)?;
         register_again(&registered)?;
@@ -259,7 +326,7 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
 /// What has registered with the service directory, each with the init
 /// service whose process serves it; the directory's own entry is left out.
 fn registered() -> Result<Vec<(String, String)>> {
-    let Some(directory) = crate::services::running(DIRECTORY_PROGRAM) else { return Ok(Vec::new()) };
+    let Some(directory) = directory_pid() else { return Ok(Vec::new()) };
     let binder = skyward_binder::driver::Binder::open()?;
     let started = skyward_sys::props(SERVICE_PIDS);
     let mut out = Vec::new();
@@ -334,17 +401,44 @@ fn say_framework(dir: &Path) -> Result<usize> {
 /// Wait until the service directory is a new process and takes calls
 /// again. init is only asked to restart it, so for a moment the one that
 /// has not read the new descriptions is still the one answering.
+fn directory_pid() -> Option<u32> {
+    skyward_sys::prop("init.svc_debug_pid.servicemanager")
+        .and_then(|pid| pid.parse().ok())
+        .filter(|pid| *pid != 0)
+        .or_else(|| crate::services::running(DIRECTORY_PROGRAM))
+        .or_else(|| crate::services::running("/mnt/system/system/bin/servicemanager"))
+}
+
+fn directory_state(name: &str) -> String {
+    let state = skyward_sys::prop(&format!("init.svc.{name}"));
+    let pid = skyward_sys::prop(&format!("{SERVICE_PIDS}{name}"));
+    format!("{name} state={state:?} pid={pid:?}")
+}
+
+fn start_hardware_directory() -> Result<()> {
+    const NAME: &str = "hwservicemanager";
+    skyward_sys::set_prop("ctl.start", NAME).context("start the hardware service directory through init")?;
+    let until = Instant::now() + REGISTER_TIMEOUT;
+    while Instant::now() < until {
+        if crate::services::registered_hardware(HARDWARE_DIRECTORY) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    anyhow::bail!("the hardware service directory did not answer: {}", directory_state(NAME));
+}
+
 fn answering_again(was: Option<u32>) -> Result<()> {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let now = crate::services::running(DIRECTORY_PROGRAM);
+        let now = directory_pid();
         // Looking the directory up in itself answers nothing, and that it
         // answers at all is the whole question.
-        if now.is_some() && now != was && crate::services::reachable() {
+        if (was.is_none() || now.is_some() && now != was) && crate::services::reachable() {
             return Ok(());
         }
         if std::time::Instant::now() >= until {
-            anyhow::bail!("the service directory did not come back");
+            anyhow::bail!("the service directory did not answer: {}", directory_state(DIRECTORY_SERVICE));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }

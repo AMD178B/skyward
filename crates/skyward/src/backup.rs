@@ -582,6 +582,19 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
     }
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
     let mut items: Vec<&Item> = manifest.items.iter().filter(|i| t.parts[index(i.part)]).collect();
+    // Preserve radio and calibration data even for an older EFS archive.
+    // Reject the entire selection before any restore target is opened.
+    if t.device == "marble" {
+        for item in &items {
+            match item.part {
+                Part::Boot => ensure!(BOOT.contains(&item.name.as_str()), "unknown boot partition {}", item.name),
+                Part::Efs => ensure!(matches!(item.name.as_str(), "modemst1" | "modemst2" | "fsg" | "fsc"),
+                                     "protected EFS partition {}", item.name),
+                Part::System => ensure!(!matches!(item.name.as_str(), "persist" | "modem"), "protected partition"),
+                _ => {}
+            }
+        }
+    }
     ensure!(!items.is_empty(), "nothing chosen to restore is in the backup");
     items.sort_by_key(|i| RESTORE_ORDER.iter().position(|&p| p == i.part));
     // All that can be seen before anything is written.

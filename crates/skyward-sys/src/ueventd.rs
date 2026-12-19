@@ -2,7 +2,14 @@ use std::collections::HashMap;
 
 /// Where the phone keeps the rules for its own device nodes, and the names
 /// its own partitions give to the accounts those rules name.
-pub const RULE_FILES: [&str; 2] = ["/vendor/etc/ueventd.rc", "/odm/etc/ueventd.rc"];
+///
+/// The ramdisk's own file comes first: a recovery's `/vendor` is not
+/// mounted when the recovery service starts, so on a phone whose rules are
+/// only in its vendor partition the list would be empty and no node would
+/// get the owner its phone describes. marble keeps the `/dev/dri/*` rule
+/// that gives the display its 0666 owner in the ramdisk's file, which is
+/// what lets the recovery open the panel.
+pub const RULE_FILES: [&str; 3] = ["/system/etc/ueventd.rc", "/vendor/etc/ueventd.rc", "/odm/etc/ueventd.rc"];
 pub const PASSWD_FILES: [&str; 2] = ["/vendor/etc/passwd", "/odm/etc/passwd"];
 pub const GROUP_FILES: [&str; 2] = ["/vendor/etc/group", "/odm/etc/group"];
 
@@ -87,7 +94,32 @@ pub fn account(known: &HashMap<String, u32>, name: &str) -> Option<u32> {
     if let Some(id) = known.get(name) {
         return Some(*id);
     }
-    name.strip_prefix("oem_").and_then(|n| n.parse().ok())
+    if let Some(id) = name.strip_prefix("oem_").and_then(|n| n.parse().ok()) {
+        return Some(id);
+    }
+    #[cfg(target_os = "android")]
+    return platform_account(name);
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
+#[cfg(target_os = "android")]
+fn platform_account(name: &str) -> Option<u32> {
+    use std::{ffi::CString, mem::MaybeUninit, ptr};
+    // Android's built-in AIDs (such as inet) may not appear in the phone's
+    // vendor files. Bionic supplies them through the normal account APIs.
+    let name = CString::new(name).ok()?;
+    let mut buffer = [0; 4096];
+    let mut entry = MaybeUninit::<libc::group>::uninit();
+    let mut found = ptr::null_mut();
+    let status = unsafe { libc::getgrnam_r(name.as_ptr(), entry.as_mut_ptr(), buffer.as_mut_ptr(), buffer.len(), &mut found) };
+    if status == 0 && !found.is_null() {
+        return Some(unsafe { entry.assume_init() }.gr_gid);
+    }
+    let mut entry = MaybeUninit::<libc::passwd>::uninit();
+    let mut found = ptr::null_mut();
+    let status = unsafe { libc::getpwnam_r(name.as_ptr(), entry.as_mut_ptr(), buffer.as_mut_ptr(), buffer.len(), &mut found) };
+    (status == 0 && !found.is_null()).then(|| unsafe { entry.assume_init() }.pw_uid)
 }
 
 /// The device-node rules in a ueventd file, in the order they are written:
@@ -204,6 +236,27 @@ mod tests {
 
     fn known() -> HashMap<String, u32> {
         accounts(&[])
+    }
+
+    /// The ramdisk's own rules are read too, and read first: a recovery's
+    /// /vendor is not mounted when the recovery service starts, so on a phone
+    /// that keeps every rule there the list would be empty and no node would
+    /// get an owner. marble keeps the /dev/dri rule that lets the panel be
+    /// opened in the ramdisk's file.
+    #[test]
+    fn the_ramdisks_own_rules_are_read_before_the_partitions() {
+        assert_eq!(RULE_FILES.first(), Some(&"/system/etc/ueventd.rc"));
+        assert!(RULE_FILES.contains(&"/vendor/etc/ueventd.rc"));
+        // The ramdisk's rule for the panel, as marble writes it.
+        let ramdisk = rules("/dev/dri/*                0666   root       graphics\n", &known());
+        assert_eq!(ramdisk.len(), 1);
+        assert_eq!((ramdisk[0].mode, ramdisk[0].uid, ramdisk[0].gid), (0o666, 0, 1003));
+        assert!(ramdisk[0].matches("/dev/dri/card0"), "the panel is under the rule");
+        // A rule a later file gives for the same node is the one that holds.
+        let mut all = ramdisk;
+        all.extend(rules("/dev/dri/*                0640   root       system\n", &known()));
+        let found = all.iter().rev().find(|r| r.matches("/dev/dri/card0")).expect("a rule for the panel");
+        assert_eq!((found.mode, found.gid), (0o640, 1000));
     }
 
     #[test]

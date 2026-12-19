@@ -63,6 +63,26 @@ pub fn with_start(own: &[u8], program: &[u8], start: &Start) -> Result<(Vec<u8>,
     Ok((image.to_bytes()?, own_ramdisk))
 }
 
+/// Marble has one boot partition per slot for both kernel and generic ramdisk.
+/// This is only used for a second system from a Skyward package.
+pub fn unified(raw:&[u8], extra:&[u8],program:&[u8],start:&Start)->Result<(Vec<u8>,Option<u64>)> {
+    let mut image=BootImage::parse(raw)?;
+    ensure!(!image.kernel.is_empty() && !program.is_empty(),"missing second kernel or mapper");
+    if !extra.is_empty() {
+        let init=BootImage::parse(extra)?;
+        ensure!(init.kernel.is_empty() && !init.ramdisk.is_empty() && image.ramdisk.is_empty(),"ambiguous second ramdisk");
+        image.ramdisk=init.ramdisk;
+    }
+    let own=(!image.ramdisk.is_empty()).then_some(image.ramdisk.len() as u64);
+    if own.is_some() {
+        ensure!(image.ramdisk.starts_with(&LZ4_LEGACY),"unsupported second system ramdisk compression");
+        let rd=Ramdisk::decode(&image.ramdisk)?;
+        ensure!(rd.find(INIT).is_some() && rd.find(START).is_none() && rd.find(MAP).is_none(),"unexpected ramdisk layout");
+    }
+    image.ramdisk.extend_from_slice(&archive(if own.is_some(){MAP}else{INIT},program,start)?);
+    Ok((image.to_bytes()?,own))
+}
+
 /// What an LZ4 archive in the legacy framing opens with, as Skyward's
 /// archive does.
 const LZ4_LEGACY: [u8; 4] = [0x02, 0x21, 0x4c, 0x18];

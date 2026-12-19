@@ -6,6 +6,9 @@ use std::path::Path;
 /// Recovery ramdisk files Skyward reads, adds or changes, as archive paths
 /// (they sit under `/` once the kernel unpacks the ramdisk).
 pub mod ramdisk {
+    /// Ramdisk-only modules for the Marble Fastbootd boot path.
+    pub const MARBLE_FASTBOOT_MODULES: &str = "lib/skyward-fastboot/modules";
+
     /// The device configuration, copied from `devices/<codename>.toml`.
     pub const CONFIG: &str = "skyward/device.toml";
     /// The UI typeface.
@@ -98,8 +101,11 @@ pub struct DeviceConfig {
 pub struct Stock {
     /// The build's version, such as OS4.0.4.0.XPACNXM.
     pub version: String,
-    /// Where the package is downloaded from, over HTTPS.
-    pub package: String,
+    /// Where the package is downloaded from, over HTTPS. Absent for a build
+    /// whose package address is not known: only `stock --out` and `described`
+    /// read the package, and they say so rather than guess an address.
+    #[serde(default)]
+    pub package: Option<String>,
     /// The recovery partition's SHA-256, in lowercase hex.
     pub recovery: String,
 }
@@ -227,6 +233,9 @@ fn from_the_top(path: &Path) -> bool {
 /// and the ticks of the screen going off by the power key, made too.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Haptics {
+    /// Prefer the Qualcomm driver's standard constant effect for short pulses.
+    #[serde(default)]
+    pub constant_pulse: bool,
     /// The driver's number for a click waveform it keeps, on phones whose
     /// driver plays the waveforms it keeps.
     #[serde(default)]
@@ -298,6 +307,8 @@ pub struct Device {
     pub brand: String,
     #[serde(default)]
     pub model: String,
+    #[serde(default)]
+    pub maintainer: Option<String>,
     #[serde(default = "default_true")]
     pub ab: bool,
     /// SoC marketing name shown on the About page.
@@ -327,6 +338,13 @@ pub struct Display {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Modules {
+    /// When specified, refuse to load this device's modules on another kernel.
+    #[serde(default)]
+    pub kernel_release: Option<String>,
+    /// When specified, require this kernel major.minor series. Module ABI
+    /// validation remains the kernel's responsibility.
+    #[serde(default)]
+    pub kernel_series: Option<String>,
     /// Partitions the phone keeps its kernel modules on, searched in order.
     #[serde(default = "default_module_sources")]
     pub sources: Vec<String>,
@@ -339,7 +357,20 @@ pub struct Modules {
 
 impl Default for Modules {
     fn default() -> Self {
-        Self { sources: default_module_sources(), load: Vec::new() }
+        Self { kernel_release: None, kernel_series: None, sources: default_module_sources(), load: Vec::new() }
+    }
+}
+
+impl Modules {
+    pub fn supports_kernel(&self, running: &str) -> bool {
+        let running = running.trim();
+        self.kernel_release.as_deref().is_none_or(|expected| expected == running)
+            && self.kernel_series.as_deref().is_none_or(|series| {
+                running.strip_prefix(series)
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .and_then(|patch| patch.as_bytes().first())
+                    .is_some_and(u8::is_ascii_digit)
+            })
     }
 }
 
@@ -609,13 +640,18 @@ impl DeviceConfig {
             }
         }
         if let Some(stock) = &cfg.stock {
-            let name = stock.package.rsplit('/').next().unwrap_or_default();
-            ensure!(
-                stock.package.starts_with("https://") && name.ends_with(".zip") && name.contains(&stock.version) && !stock.version.is_empty(),
-                "[stock] package: {} is not an HTTPS address of the full package of {}",
-                stock.package,
-                stock.version
-            );
+            // The package is optional: a build whose package address is not
+            // known still names the recovery partition it was made on, and
+            // only the two subcommands that download say the address is
+            // missing.
+            if let Some(package) = &stock.package {
+                let name = package.rsplit('/').next().unwrap_or_default();
+                ensure!(
+                    package.starts_with("https://") && name.ends_with(".zip") && name.contains(&stock.version) && !stock.version.is_empty(),
+                    "[stock] package: {package} is not an HTTPS address of the full package of {}",
+                    stock.version
+                );
+            }
             ensure!(
                 stock.recovery.len() == 64 && stock.recovery.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
                 "[stock] recovery: {} is not a SHA-256 in lowercase hex",
@@ -879,7 +915,8 @@ mod tests {
         ] {
             let stock = DeviceConfig::parse(text).unwrap().stock.expect("a stock build to build on");
             assert_eq!(stock.version, version);
-            assert!(stock.package.ends_with(".zip") && stock.package.contains(&format!("/{version}/")), "{}", stock.package);
+            let package = stock.package.as_deref().expect("a package to download it from");
+            assert!(package.ends_with(".zip") && package.contains(&format!("/{version}/")), "{package}");
         }
     }
 

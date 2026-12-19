@@ -1,0 +1,18 @@
+
+
+# Started by Skyward after it mounts the stock runtime APEX and publishes VINTF.
+service servicemanager /system/bin/sh /system/etc/skyward-launch-service.sh /mnt/system/system/bin/servicemanager
+    disabled
+    user system
+    group system readproc
+    seclabel u:r:servicemanager:s0
+    file /dev/kmsg w
+    stdio_to_kmsg
+
+service hwservicemanager /system/bin/sh /system/etc/skyward-launch-service.sh /mnt/system_ext/bin/hwservicemanager
+    disabled
+    user system
+    group system readproc
+    seclabel u:r:hwservicemanager:s0
+    file /dev/kmsg w
+    stdio_to_kmsg

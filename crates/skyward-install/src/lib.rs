@@ -10,6 +10,8 @@ pub mod commands;
 pub mod fuse;
 pub mod image;
 pub mod keep;
+#[cfg(any(target_os = "android", test))]
+mod logs;
 pub mod ota;
 pub mod package;
 pub mod script;
@@ -24,7 +26,9 @@ mod run;
 
 pub use image::{Candidate, Filesystem, ImageKind, Place, Ramdisk, Target};
 #[cfg(target_os = "android")]
-pub use run::{Detach, Installer};
+pub use logs::{engine_log, save_run_logs_best_effort};
+#[cfg(target_os = "android")]
+pub use run::{ram_sideload, require_unmapped_super, Detach, Installer};
 use skyward_info::{Battery, Charge};
 use skyward_vab::{Slot, SnapshotState};
 
@@ -71,12 +75,12 @@ pub fn battery_refusal(battery: &Battery) -> Option<Refusal> {
 
 /// Where the installer keeps what update_engine wrote while it last
 /// installed an update, in the recovery service's own folder.
-pub const ENGINE_LOG: &str = "/skyward/run/update_engine.log";
+pub const ENGINE_LOG: &str = "/metadata/ota/skyward/run/update_engine.log";
 
 /// Where the installer keeps what the install script it last ran showed
 /// and asked for, with what it and the programs it ran wrote, in the
 /// recovery service's own folder.
-pub const SCRIPT_LOG: &str = "/skyward/run/install-script.log";
+pub const SCRIPT_LOG: &str = "/dev/skyward-install-script.log";
 
 /// What the screen asks of an install besides the package.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

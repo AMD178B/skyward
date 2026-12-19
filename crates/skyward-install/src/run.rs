@@ -15,7 +15,7 @@ use crate::ota::{self, Log, Status};
 use crate::package::{self, Build, Package, Phone, Update};
 use crate::script::{self, Bar, Request};
 use crate::signature::{self, Verdict};
-use crate::{Command, Event, Failure, Options, Outcome, Reflash, Refusal, Stage, ENGINE_LOG, SCRIPT_LOG};
+use crate::{Command, Event, Failure, Options, Outcome, Reflash, Refusal, Stage, SCRIPT_LOG};
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use skyward_sys::worker::{Teller, Worker};
 use skyward_sys::{kmsg, prop};
@@ -427,12 +427,37 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
     }
 }
 
+/// An explicit ramdisk marker selects the standalone installer image.
+pub fn ram_sideload() -> bool {
+    Path::new("/skyward-ram-sideload").is_file()
+}
+
+pub fn require_unmapped_super() -> Result<()> {
+    let state = skyward_vab::snapshot_state()?;
+    ensure!(state == SnapshotState::None, "cannot install raw super while OTA state is {state:?}");
+    let super_device = fs::canonicalize(Path::new(skyward_block::BY_NAME).join("super"))
+        .context("resolve the physical super device")?;
+    let name = super_device.file_name().context("super has no kernel block name")?;
+    let holders = Path::new("/sys/class/block").join(name).join("holders");
+    let mut entries = fs::read_dir(&holders).with_context(|| format!("read {}", holders.display()))?;
+    if let Some(entry) = entries.next() {
+        let entry = entry.context("read a super holder")?;
+        bail!("physical super is still in use by {}", entry.file_name().to_string_lossy());
+    }
+    Ok(())
+}
+
 /// Install the package being served, `size` bytes; `file_name` is the name
 /// of its file, where it is one on the phone.
 fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<&str>) -> Result<Done> {
     let file = File::open(fuse::PACKAGE).context("open the package")?;
     let package = package::identify(BufReader::with_capacity(1 << 16, file))?;
     let _ = kmsg(&format!("install: {}", describe(&package)));
+    if ram_sideload() {
+        ensure!(matches!(ctx.origin, Origin::Computer), "RAM sideload accepts packages over USB only");
+        ensure!(matches!(&package, Package::Script), "RAM sideload accepts a recovery ZIP script");
+        require_unmapped_super()?;
+    }
     match package {
         Package::Update(update) => update_system(ctx, mount, &update),
         // The system asks for packages that install themselves, as Android's
@@ -595,14 +620,25 @@ fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Res
     // update_engine mounts /metadata itself, as in the stock recovery, keeps
     // the update's state there, and unmounts it when done. The recovery
     // reads the state from it read-only again afterwards.
+    let disk_logs = skyward_sys::pause_disk_logs();
     let metadata = Path::new(METADATA);
-    if skyward_block::mount::is_mount_point(metadata)? {
-        skyward_block::mount::umount(metadata)?;
+    let code = (|| {
+        if skyward_block::mount::is_mount_point(metadata)? {
+            skyward_block::mount::umount(metadata)?;
+        }
+        let _ = kmsg("install: /metadata released to update_engine");
+        apply(ctx, mount, update)
+    })();
+    match remount_metadata() {
+        Ok(()) => {
+            let _ = kmsg(&format!("install: /metadata available; OTA result: {code:?}"));
+            crate::save_run_logs_best_effort();
+        }
+        Err(e) => {
+            let _ = kmsg(&format!("install: /metadata not mounted again; logs retained in RAM: {e:#}"));
+        }
     }
-    let code = apply(ctx, mount, update);
-    if let Err(e) = remount_metadata() {
-        let _ = kmsg(&format!("install: /metadata not mounted again: {e:#}"));
-    }
+    drop(disk_logs);
     Ok(match code? {
         0 => {
             if let Some(kept) = &kept {
@@ -711,10 +747,10 @@ fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
             Ok(())
         });
     }
+    let mut log = crate::logs::new_engine_log()?;
     let mut child = command.spawn().with_context(|| format!("start {}", ota::PROGRAM))?;
     drop(status_write);
     let stderr = child.stderr.take().expect("stderr is piped");
-    let mut log = File::create(ENGINE_LOG).with_context(|| format!("create {ENGINE_LOG}"))?;
 
     let (tx, rx) = mpsc::channel();
     let status_tx = tx.clone();
@@ -745,6 +781,7 @@ fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
             Ok(Line::Status(Status::Step(step))) => finishing = step == 2,
             Ok(Line::Status(Status::Error(code))) => error = Some(code),
             Ok(Line::Log(Log::Partition(_))) => partitions += 1,
+            Ok(Line::Log(Log::Applying(_))) => {}
             Ok(Line::Log(Log::Overwriting)) => ctx.send(Event::Overwriting),
             Ok(Line::Log(Log::Hashing { index, partition })) => verifying = Some((index, partition)),
             Err(RecvTimeoutError::Timeout) => {}
@@ -968,17 +1005,23 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
     extract_script()?;
     shell_at_sbin()?;
-    let kept = hold(ctx, slot)?;
-    installed_boot_set()?;
-    detach_once(ctx)?;
-    // While an update is in flight, the slot's partitions in super are its
-    // and stay unmapped.
-    let mapped = match skyward_vab::snapshot_state()? {
-        SnapshotState::None => skyward_vab::map_slot(slot)?,
-        state => {
-            let _ = kmsg(&format!("install: the slot's partitions stay unmapped while an update is in flight ({state:?})"));
-            SlotMaps::default()
-        }
+    let (kept, mapped) = if ram_sideload() {
+        require_unmapped_super()?;
+        // Keep the ZIP's paired recovery and leave the underlying mappings absent.
+        let _ = kmsg("RAM sideload: raw super has no holders; starting ZIP without map_slot");
+        (None, SlotMaps::default())
+    } else {
+        let kept = hold(ctx, slot)?;
+        installed_boot_set()?;
+        detach_once(ctx)?;
+        let mapped = match skyward_vab::snapshot_state()? {
+            SnapshotState::None => skyward_vab::map_slot(slot)?,
+            state => {
+                let _ = kmsg(&format!("install: the slot's partitions stay unmapped while an update is in flight ({state:?})"));
+                SlotMaps::default()
+            }
+        };
+        (kept, mapped)
     };
     let mounted = skyward_block::mount::mount_ids()?;
     let ran = run_binary(ctx);
@@ -1066,7 +1109,10 @@ impl Drop for Group {
 /// whether it asked for the cache partition to be erased after. What it
 /// leaves running is ended with it.
 fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
-    let mut log = File::create(SCRIPT_LOG).with_context(|| format!("create {SCRIPT_LOG}"))?;
+    // Metadata is read-only while the installer owns the mount.
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut log = File::options().write(true).create(true).truncate(true)
+        .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(SCRIPT_LOG).with_context(|| format!("create {SCRIPT_LOG}"))?;
     let (requests_read, requests_write) = pipe()?;
     let (output_read, output_write) = pipe()?;
     let fd = requests_write.as_raw_fd();

@@ -1731,3 +1731,14 @@ mod tests {
         assert_eq!(users(Lang::Fr, &[10]), texts::users::user(Lang::Fr, 10));
     }
 }
+
+#[test]
+fn marble_capacity_bins() {
+    for n in [8,12,16] {
+        assert_eq!(ram(n*1024*1024-950000),format!("{n}.0 GB"));
+    }
+    for (n,label) in [(226,"256GB"),(475,"512GB"),(980,"1TB")] {
+        assert_eq!(capacity(n*1_000_000_000),label);
+    }
+    assert_eq!(panel((1080,2400)),"2400 x 1080");
+}

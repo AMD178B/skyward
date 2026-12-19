@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 // linux/input-event-codes.h
 const EV_FF: u16 = 0x15;
 const FF_PERIODIC: u16 = 0x51;
+const FF_CONSTANT: u16 = 0x52;
 const FF_CUSTOM: u16 = 0x5d;
 
 /// The ticks play at this share of the drive the driver gives samples at in
@@ -44,6 +45,7 @@ pub struct Haptics {
 
 /// What a click is.
 enum Click {
+    Constant(u16),
     /// A waveform the driver keeps, by its number. The driver says how long
     /// it plays as it loads it.
     Kept(i16),
@@ -57,19 +59,24 @@ impl Haptics {
     /// fills the driver's queue with what it plays, so the click is loaded
     /// only as it is played.
     pub fn open(cfg: &skyward_config::Haptics) -> Result<Haptics> {
-        let (path, dev) = motor()?;
-        let hz = resonance(&cfg.resonance)?;
-        let click = match cfg.click {
-            Some(id) => {
-                eprintln!("haptics {}: clicks with waveform {id}, ticks made for a motor swinging at {hz} Hz", path.display());
-                Click::Kept(id)
-            }
-            None => {
-                eprintln!("haptics {}: clicks and ticks made for a motor swinging at {hz} Hz", path.display());
-                Click::Samples { data: made(hz), rate: RATE }
-            }
+        let (path, dev) = motor(cfg.constant_pulse)?;
+        let (click, ticks) = if cfg.constant_pulse {
+            eprintln!("haptics {}: Qualcomm force-feedback pulses", path.display());
+            (Click::Constant(18), Click::Constant(12))
+        } else {
+            let hz = resonance(&cfg.resonance)?;
+            let click = match cfg.click {
+                Some(id) => {
+                    eprintln!("haptics {}: clicks with waveform {id}, ticks made for a motor swinging at {hz} Hz", path.display());
+                    Click::Kept(id)
+                }
+                None => {
+                    eprintln!("haptics {}: clicks and ticks made for a motor swinging at {hz} Hz", path.display());
+                    Click::Samples { data: made(hz), rate: RATE }
+                }
+            };
+            (click, Click::Samples { data: ticks(hz), rate: TICKS_RATE })
         };
-        let ticks = Click::Samples { data: ticks(hz), rate: TICKS_RATE };
         Ok(Haptics { dev, click, ticks, strength: cfg.strength, scale_samples: cfg.scale_samples, playing: Arc::new(Mutex::new(None)), clicks: 0 })
     }
 
@@ -94,7 +101,10 @@ impl Haptics {
         }
         let effect = if ticks { &self.ticks } else { &self.click };
         let loaded = upload(&self.dev, effect, share, self.scale_samples).context("load the click")?;
-        play(&mut self.dev, loaded.slot).context("play the click")?;
+        if let Err(error) = play(&mut self.dev, loaded.slot) {
+            let _ = erase(&self.dev, loaded.slot);
+            return Err(error).context("play the click");
+        }
         self.clicks += 1;
         let this = (loaded.slot, self.clicks);
         *playing = Some(this);
@@ -137,9 +147,15 @@ pub fn probe(cfg: &skyward_config::Haptics, position: f32, ticks: bool) -> Resul
 
 /// The first input device under /dev/input that takes periodic
 /// force-feedback effects, opened for writing.
-fn motor() -> Result<(PathBuf, File)> {
+fn motor(constant_pulse: bool) -> Result<(PathBuf, File)> {
     for (path, dev) in evdev::raw_stream::enumerate() {
-        if takes_periodic(&dev) {
+        let suitable = if constant_pulse {
+            dev.name() == Some("qcom-hv-haptics") &&
+                dev.supported_ff().is_some_and(|ff| ff.contains(evdev::FFEffectCode::FF_CONSTANT))
+        } else {
+            takes_periodic(&dev)
+        };
+        if suitable {
             let file = OpenOptions::new().read(true).write(true).open(&path).with_context(|| format!("open {}", path.display()))?;
             return Ok((path, file));
         }
@@ -198,6 +214,7 @@ fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<
     let mut kept: [i16; 3] = [0; 3];
     let mut samples = Samples { index: 0, length: 0, rate: RATE, data: std::ptr::null() };
     let (len, data) = match click {
+        Click::Constant(ms) => return upload_constant(dev, *ms, share),
         Click::Kept(id) => {
             kept[0] = *id;
             (std::mem::size_of_val(&kept), kept.as_mut_ptr())
@@ -230,13 +247,9 @@ fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<
     // The union holds the periodic effect; it is exactly as large.
     const _: () = assert!(std::mem::size_of::<libc::ff_periodic_effect>() == std::mem::size_of::<[u64; 4]>());
     effect.u = unsafe { std::mem::transmute::<libc::ff_periodic_effect, [u64; 4]>(periodic) };
-    // EVIOCSFF: _IOW('E', 0x80, struct ff_effect)
-    let size = std::mem::size_of::<libc::ff_effect>() as u32;
-    let request = (1u32 << 30) | (size << 16) | (u32::from(b'E') << 8) | 0x80;
-    if unsafe { libc::ioctl(dev.as_raw_fd(), request as _, &mut effect) } < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    upload_effect(dev, &mut effect)?;
     let length = match click {
+        Click::Constant(ms) => Duration::from_millis(u64::from(*ms)),
         Click::Kept(id) => {
             let [_, seconds, millis] = kept;
             let length = Duration::from_secs(u64::try_from(seconds)?) + Duration::from_millis(u64::try_from(millis)?);
@@ -247,6 +260,36 @@ fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<
         Click::Samples { data, rate } => Duration::from_secs_f64(data.len() as f64 / f64::from(*rate)),
     };
     Ok(Loaded { slot: effect.id, length })
+}
+
+fn upload_constant(dev: &File, ms: u16, share: f32) -> Result<Loaded> {
+    let mut effect = libc::ff_effect {
+        type_: FF_CONSTANT,
+        id: -1,
+        direction: 0,
+        trigger: libc::ff_trigger { button: 0, interval: 0 },
+        replay: libc::ff_replay { length: ms, delay: 0 },
+        u: [0; 4],
+    };
+    let data = libc::ff_constant_effect {
+        level: (share.clamp(0.0, 1.0) * f32::from(i16::MAX)).round() as i16,
+        envelope: libc::ff_envelope { attack_length: 0, attack_level: 0, fade_length: 0, fade_level: 0 },
+    };
+    // The union is zero-initialized, and ff_constant_effect has no padding.
+    const _: () = assert!(std::mem::size_of::<libc::ff_constant_effect>() == 10);
+    unsafe { effect.u.as_mut_ptr().cast::<libc::ff_constant_effect>().write(data) };
+    upload_effect(dev, &mut effect)?;
+    Ok(Loaded { slot: effect.id, length: Duration::from_millis(u64::from(ms)) })
+}
+
+fn upload_effect(dev: &File, effect: &mut libc::ff_effect) -> io::Result<()> {
+    let size = std::mem::size_of::<libc::ff_effect>() as u32;
+    let request = (1u32 << 30) | (size << 16) | (u32::from(b'E') << 8) | 0x80;
+    if unsafe { libc::ioctl(dev.as_raw_fd(), request as _, effect) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 /// Start the loaded effect in slot `id`.

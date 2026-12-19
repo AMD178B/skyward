@@ -28,7 +28,7 @@ impl App {
 
     /// Light the panel, as if just touched: the content comes up from as
     /// dark as it is.
-    pub(super) fn wake(&mut self, now: u64) {
+    pub fn wake(&mut self, now: u64) {
         if !self.display_on {
             self.display_on = true;
             self.dirty = true;

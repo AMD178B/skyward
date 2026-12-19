@@ -30,6 +30,14 @@ pub struct Places<'a> {
 /// system, of the slot the other system's boot set is in.
 pub fn switch(places: &Places, next: Slot, to: Who) -> Result<()> {
     let mut state = State::load(places.state)?;
+    #[cfg(target_os="android")]
+    if let Some(s)=state.store.as_ref().filter(|s|s.init_boot==0) {
+        for slot in [Slot::A,Slot::B] {
+            ensure!(!store::partition(places.by_name,store::INIT_BOOT,slot).try_exists()? &&
+                    skyward_block::size_bytes(store::partition(places.by_name,store::BOOT,slot))?==s.boot,
+                    "unified slot layout changed");
+        }
+    }
     ensure!(state.switching.is_none(), "a switch begun before is not done yet");
     ensure!(state.system.is_some(), "no other system is installed");
     let slot = match (to, &state.occupied) {
@@ -67,7 +75,12 @@ fn other_init_boot(places: &Places, state: &State) -> Result<Vec<u8>> {
     let system = state.system.as_ref().context("no other system is installed")?;
     let stored = store::init_boot(store, places.store, &system.set)?;
     let program = fs::read(places.program).with_context(|| format!("read {}", places.program.display()))?;
-    boot::with_program(&stored, system.own_ramdisk, &program, &system.start())
+    let made=boot::with_program(&stored, system.own_ramdisk, &program, &system.start())?;
+    if store.init_boot==0 {
+        ensure!(made.len() as u64<=store.boot && boot::starts_from_data(&made) &&
+                !skyward_bootimg::BootImage::parse(&made)?.kernel.is_empty(),"invalid or oversized unified boot");
+    }
+    Ok(made)
 }
 
 /// Finish the switch the state holds; `init_boot` is the other system's
@@ -132,7 +145,8 @@ pub fn held(state: &State, by_name: &Path, starts: Slot) -> Result<Held> {
         return Ok(Held::Recorded);
     }
     let Some(occupied) = &state.occupied else {
-        let init_boot = store::partition(by_name, store::INIT_BOOT, starts);
+        let mut init_boot = store::partition(by_name, store::INIT_BOOT, starts);
+        if !init_boot.try_exists()? {init_boot=store::partition(by_name,store::BOOT,starts);}
         return Ok(match fs::read(&init_boot) {
             Ok(image) if boot::starts_from_data(&image) => Held::Unrecorded,
             Ok(_) => Held::Recorded,
@@ -222,6 +236,42 @@ mod tests {
         let program = path.join("system-init");
         std::fs::write(&program, b"new program").unwrap();
         Bench { _dir: dir, dir: path, state: state_path, store: device, program }
+    }
+
+    #[test]
+    fn marble_unified_boot_and_interrupted_switch() {
+        let b=installed();
+        let mut state=State::load(&b.state).unwrap();
+        let store=state.store.as_mut().unwrap();
+        store.boot=32768;store.init_boot=0;
+        let orig=vec![0xa1;32768];
+        for slot in ["a","b"] {
+            fs::remove_file(b.dir.join(format!("init_boot_{slot}"))).unwrap();
+            fs::write(b.dir.join(format!("boot_{slot}")),&orig).unwrap();
+        }
+        let mut part=BootImage::parse(&template(b"")).unwrap();
+        part.kernel=vec![11;4096];
+        let raw=part.to_bytes().unwrap();
+        let (merged,own)=boot::unified(&raw,&[],b"old",&start()).unwrap();
+        assert!(own.is_none());
+        assert!(boot::unified(&raw,&raw,b"old",&start()).is_err());
+        let set=put(store,&b.store,OTHER,&mut merged.as_slice(),merged.len() as u64,&[]).unwrap();
+        state.system.as_mut().unwrap().set=set;
+        state.save(&b.state).unwrap();
+        switch(&b.places(),Slot::A,Who::Other).unwrap();
+        assert_eq!(b.program_in("boot_a"),b"new program");
+        assert_eq!(BootImage::parse(&b.read("boot_a")).unwrap().kernel,part.kernel);
+        assert_eq!(held(&State::default(),&b.dir,Slot::A).unwrap(),Held::Unrecorded);
+        switch(&b.places(),Slot::A,Who::Installed).unwrap();
+        assert_eq!(b.read("boot_a"),orig);
+        let mut state=State::load(&b.state).unwrap();
+        state.switching=Some(Switching{to:Who::Other,slot:"_a".into(),saved:false});
+        state.save(&b.state).unwrap();
+        assert!(resume(&b.places()).unwrap());
+        switch(&b.places(),Slot::B,Who::Installed).unwrap();
+        assert_eq!(b.read("boot_a"),orig);
+        assert_eq!(b.read("boot_b"),orig);
+        assert!(!b.dir.join("init_boot_a").exists());
     }
 
     #[test]

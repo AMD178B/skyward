@@ -337,7 +337,7 @@ impl<'a> Panel<'a> {
 
 fn info() -> DeviceInfo {
     DeviceInfo {
-        model: "Xiaomi 13 Ultra".into(),
+        model: "Xiaomi 13 Ultra".into(), regulatory: None, maintainer: None,
         codename: "ishtar".into(),
         soc: None,
         cpu: Some(Cpu { cores: 8, max_khz: Some(3_187_200) }),

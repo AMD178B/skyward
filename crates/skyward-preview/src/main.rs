@@ -182,7 +182,7 @@ fn main() -> Result<()> {
         eprintln!("axis {tag}: {min}..{max} (default {def})");
     }
 
-    let cfg = DeviceConfig::load(root.join("devices/nezha.toml"))?;
+    let cfg = DeviceConfig::load(root.join("devices/marble.toml"))?;
     let (w, h) = (cfg.display.width, cfg.display.height);
     let ppd = cfg.display.density as f32 / 160.0;
     let light = Theme::light(w, h, ppd);
@@ -208,7 +208,30 @@ fn main() -> Result<()> {
         _ => {}
     }
 
-    let info = nezha(&cfg);
+    let mut info = nezha(&cfg);
+    let variant = std::env::var("MARBLE_MODEL").unwrap_or_else(|_| cfg.device.model.clone());
+    let (name,id) = skyward_info::marble_identity([variant.as_str()]).ok_or_else(|| anyhow!("unrecognised marble variant"))?;
+    info.model = name.into();
+    info.regulatory = Some(id.into());
+    info.maintainer = cfg.device.maintainer.clone();
+    info.kernel = Some("6.6.165-4k-marble-r1".into());
+    info.cpu = Some(Cpu { cores: 8, max_khz: Some(2_918_400) });
+    info.battery.as_mut().unwrap().design = Some(5_000_000);
+    info.battery.as_mut().unwrap().full = Some(4_950_000);
+    info.android = Some("15".into());
+    info.os_version = Some("OS3.0.5.0.VMRCNXM".into());
+    for dark in [false, true] {
+        let mut app = opened(Screen::About, w, h, ppd);
+        app.state.dark = dark;
+        let mut frame = whole_page(&mut app, &fonts, &info);
+        let bg = app.theme().pal.bg;
+        let mut backing = Canvas::new(frame.w, frame.h);
+        backing.clear(bg);
+        backing.put(&frame, 0);
+        frame = backing;
+        write_png(&out.join(if dark {"marble-about-dark.png"} else {"marble-about-light.png"}), &frame)?;
+    }
+    if args.iter().any(|a| a == "--about-only") { return Ok(()); }
     let pending = DeviceInfo { snapshot: SnapshotState::Snapshotted, ..info.clone() };
     let pattern = Data::Locked { user: 0, keys: Keys::Pattern, checking: false };
     // Whole pages, the way a long screenshot shows them. The About page's
@@ -1586,7 +1609,7 @@ fn main() -> Result<()> {
         ("26-reboot-pulled-down", Screen::Reboot, false, &|app, f| hold(app, f, 900.0, 1700.0)),
         ("27-back-cue-short", Screen::Home, false, &|app, f| swipe_in(app, f, &info, 133.0)),
         ("28-back-cue-armed", Screen::Home, false, &|app, f| swipe_in(app, f, &info, 323.0)),
-        ("29-about-scrolled", Screen::About, false, &|app, f| drag(app, f, 1900.0, 1500.0)),
+        ("29-about-scrolled", Screen::About, false, &|app, f| drag(app, f, 2230.0, 210.0)),
         ("64-files-scrolled", Screen::Files, false, &|app, f| {
             app.set_files("/system/bin".into(), Ok(sample_bin()), LISTED);
             app.frame(f, &info);
@@ -2489,7 +2512,7 @@ fn whole_page(app: &mut App, f: &Fonts, info: &DeviceInfo) -> Canvas {
 /// config supplies the SoC name, panel and screen size).
 fn nezha(cfg: &DeviceConfig) -> DeviceInfo {
     DeviceInfo {
-        model: "Xiaomi 17 Ultra by Leica".into(),
+        model: "Xiaomi 17 Ultra by Leica".into(), regulatory: None, maintainer: None,
         codename: cfg.device.codename.clone(),
         soc: cfg.device.soc.clone(),
         cpu: Some(Cpu { cores: 8, max_khz: Some(4_608_000) }),

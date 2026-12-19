@@ -123,6 +123,11 @@ pub fn space(path: &Path) -> io::Result<Space> {
     Ok(Space { total: blocks * size, free: free * size, available: available * size })
 }
 
+/// Whether the filesystem visible at `path` is mounted read-only.
+pub fn is_read_only(path: &Path) -> io::Result<bool> {
+    Ok(statvfs(path)?.f_flag & libc::ST_RDONLY != 0)
+}
+
 /// What the kernel says of the filesystem that holds `path`.
 fn statvfs(path: &Path) -> io::Result<libc::statvfs> {
     let c = CString::new(path.as_os_str().as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
@@ -148,9 +153,33 @@ mod sys {
     use std::path::{Path, PathBuf};
     use std::ptr::null;
 
-    /// Where mounts wait while the mount point above them is covered or
-    /// uncovered. It is on rootfs, which is private during the moves.
-    const PARK: &str = "/skyward/park";
+    /// Use Recovery scratch space when metadata is mounted read-only.
+    fn park_directory(target: &Path) -> Result<PathBuf> {
+        let mut last_error = None;
+        for base in [Path::new("/tmp"), Path::new("/metadata/ota/skyward")] {
+            let base = match base.canonicalize() {
+                Ok(base) if !base.starts_with(target) => base,
+                Ok(_) => continue,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            let template = base.join("park.XXXXXX");
+            let mut bytes = cstr(&template)?.into_bytes_with_nul();
+            // mkdtemp atomically creates a private directory and writes its name in place.
+            if unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) }.is_null() {
+                last_error = Some(os_error());
+                continue;
+            }
+            bytes.pop();
+            return Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)));
+        }
+        match last_error {
+            Some(error) => Err(error).context("create mount parking directory outside the target"),
+            None => bail!("no mount parking directory outside {}", target.display()),
+        }
+    }
 
     fn cstr(p: &Path) -> Result<CString> {
         CString::new(p.as_os_str().as_bytes()).with_context(|| format!("{} holds a NUL", p.display()))
@@ -362,6 +391,7 @@ mod sys {
 
     #[derive(Default)]
     struct Parked {
+        directory: Option<PathBuf>,
         /// Original mount point and where it waits.
         moved: Vec<(PathBuf, PathBuf)>,
         /// Shared mounts made private for the moves.
@@ -381,19 +411,37 @@ mod sys {
         if top.is_empty() {
             return Ok(parked);
         }
+        let directory = park_directory(target)?;
+        parked.directory = Some(directory.clone());
         let rootfs = all.iter().rev().find(|m| m.mount_point == Path::new("/")).map(|m| m.mnt_id);
-        let parents: HashSet<i32> = top.iter().map(|m| m.pid).chain(rootfs).collect();
-        for m in all.iter().filter(|m| parents.contains(&m.mnt_id)) {
-            if m.opt_fields.iter().any(|f| matches!(f, MountOptFields::Shared(_))) {
-                remount(&m.mount_point, libc::MS_PRIVATE, "private")?;
-                parked.privatized.push(m.mount_point.clone());
+        // The return move has the staging mount as its source parent.
+        // Linux refuses that move too if the staging parent is shared.
+        let staging = all.iter()
+            .filter(|m| directory.starts_with(&m.mount_point))
+            .max_by_key(|m| m.mount_point.components().count())
+            .map(|m| m.mnt_id);
+        let parents: HashSet<i32> = top.iter().map(|m| m.pid).chain(rootfs).chain(staging).collect();
+        let mut prepare = || -> Result<()> {
+            for m in all.iter().filter(|m| parents.contains(&m.mnt_id)) {
+                if m.opt_fields.iter().any(|f| matches!(f, MountOptFields::Shared(_))) {
+                    remount(&m.mount_point, libc::MS_PRIVATE, "private")?;
+                    parked.privatized.push(m.mount_point.clone());
+                }
             }
-        }
-        for (i, m) in top.iter().enumerate() {
-            let at = Path::new(PARK).join(i.to_string());
-            fs::create_dir_all(&at).with_context(|| format!("create {}", at.display()))?;
-            move_mount(&m.mount_point, &at)?;
-            parked.moved.push((m.mount_point.clone(), at));
+            for (i, m) in top.iter().enumerate() {
+                let at = directory.join(i.to_string());
+                fs::create_dir(&at).with_context(|| format!("create {}", at.display()))?;
+                if let Err(error) = move_mount(&m.mount_point, &at) {
+                    let _ = fs::remove_dir(&at);
+                    return Err(error);
+                }
+                parked.moved.push((m.mount_point.clone(), at));
+            }
+            Ok(())
+        };
+        if let Err(error) = prepare() {
+            unpark(parked).with_context(|| format!("after {error:#}"))?;
+            return Err(error);
         }
         Ok(parked)
     }
@@ -403,8 +451,8 @@ mod sys {
             move_mount(at, home)?;
             fs::remove_dir(at).with_context(|| format!("remove {}", at.display()))?;
         }
-        if !parked.moved.is_empty() {
-            fs::remove_dir(PARK).with_context(|| format!("remove {PARK}"))?;
+        if let Some(directory) = &parked.directory {
+            fs::remove_dir(directory).with_context(|| format!("remove {}", directory.display()))?;
         }
         for p in &parked.privatized {
             remount(p, libc::MS_SHARED, "shared")?;

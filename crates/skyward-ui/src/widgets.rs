@@ -2761,7 +2761,7 @@ pub fn spec_card(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, title: &str, it
     let first_title = top + m.dp(23.0) + f.heading.cap(title_px);
     let title_pitch = m.dp(33.0);
     let first = first_title + title_pitch * lines.len().saturating_sub(1) as f32 + m.dp(39.4);
-    let (pitch, drop) = (m.dp(45.7), m.dp(15.5));
+    let (pitch, drop) = (m.dp(53.0), m.dp(19.5));
     let last_caption = first + pitch * items.len().saturating_sub(1) as f32 + drop;
     let bottom = last_caption + m.dp(19.7);
     c.fill_round_rect(card_x, top, right - card_x, bottom - top, m.card_radius, tone.card);
