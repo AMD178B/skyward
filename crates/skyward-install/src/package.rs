@@ -334,6 +334,18 @@ METADATA_SIZE=1024
     }
 
     #[test]
+    fn a_script_does_not_take_priority_over_ota_checks() {
+        let package = |method| zip_with(&[
+            (UPDATE_BINARY, b"#!/sbin/sh\n", CompressionMethod::Stored),
+            ("payload.bin", b"CrAU", method),
+            ("payload_properties.txt", PROPERTIES_TEXT.as_bytes(), CompressionMethod::Stored),
+            ("META-INF/com/android/metadata", METADATA_TEXT.as_bytes(), CompressionMethod::Stored),
+        ]);
+        assert!(matches!(identify(Cursor::new(package(CompressionMethod::Stored))).unwrap(), Package::Update(_)));
+        assert!(identify(Cursor::new(package(CompressionMethod::Deflated))).is_err());
+    }
+
+    #[test]
     fn script_zips_compressed_payloads_and_other_files_are_told_apart() {
         let script = zip_with(&[("META-INF/com/google/android/update-binary", b"#!/sbin/sh\n", CompressionMethod::Deflated)]);
         assert_eq!(identify(Cursor::new(script)).unwrap(), Package::Script);

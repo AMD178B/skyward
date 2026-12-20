@@ -316,3 +316,19 @@ pub enum Command {
     /// Stop without installing anything.
     Cancel,
 }
+
+/// OTA, second-system and arbitrary ZIP installers can all write dynamic
+/// partitions. Neither a confirmation nor a valid signature overrides VAB.
+#[cfg(any(target_os = "android", test))]
+fn pending(state: SnapshotState) -> Option<Refusal> {
+    (state != SnapshotState::None).then_some(Refusal::Pending(state))
+}
+
+#[test]
+fn only_an_idle_snapshot_allows_an_installer() {
+    use SnapshotState::*;
+    assert_eq!(pending(SnapshotState::None), Option::None);
+    for state in [Writing, Snapshotted, Merging, NeedsReboot, MergeFailed, Unknown] {
+        assert_eq!(pending(state), Some(Refusal::Pending(state)));
+    }
+}

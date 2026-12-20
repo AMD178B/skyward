@@ -23,6 +23,14 @@ The same kernel-less Recovery uses the active slot's kernel. The commands below 
 2. 从当前槽的 `vendor_boot` 读取 ramdisk，在内存目录 `/tmp/vendor_modules` 建立模块索引。[依赖解析器](../crates/skyward-modules/src/lib.rs)还会查找已合并的模块目录及已挂载的 `vendor_dlkm`、`vendor`、`system_dlkm`。例如测试用的 6.6 驱动中，显示、触控和无线网络都需要从 `vendor_dlkm` 补齐。
 3. 缺少文件时才查同系列内置驱动。已有模块加载失败时，不继续尝试其他签名的同名副本。模块仍受运行内核的签名、版本及符号 CRC 检查约束。更新内核时要保留配套的启动和驱动分区。Recovery 的 AVB 签名与驱动签名分开验证。
 
+## 更新与 fastbootd
+
+- 本地安装与普通 sideload 共用快照检查。OTA 和传统脚本 ZIP 在确认后重新检查。状态无法读取或存在未完成的更新时，暂停安装。脚本包也可能改写动态分区，签名验证不能替代快照检查。
+- 请在「高级 > 系统更新」查看更新状态。常规 A/B 更新有可靠来源时显示来源槽、目标槽和当前槽。写入未完成、等待启动、正在合并、待清理、合并失败分别提示。由 Android 管理的快照交给系统处理。没有确认所有快照均已映射时，不显示手动合并按钮。
+- 合并长时间没有可测进度时，每两分钟最多记录一次告警，不强制中断。遇到合并失败请保留错误码和日志，不要删除 OTA 文件或强行切槽。
+- fastbootd 独占期间不启动合并线程。仅在快照状态明确空闲且驱动不全时，尝试只读映射当前槽的驱动分区。映射清理失败时停止进入 fastbootd。额外的内置模块集按实际内核版本匹配，保留内核模块验签。
+- 离线测试覆盖状态分支、混合 ZIP 识别、模块依赖顺序、合并停滞告警及错误恢复。实际 OTA 合并、模块加载、显示和 USB 枚举仍需在对应设备和内核上验证。
+
 ## Build and test / 编译与测试
 
 Use Linux, the [pinned Rust toolchain](../rust-toolchain.toml), Android NDK r29 and cargo-ndk 4.1.2. Set `ANDROID_NDK_HOME` to the NDK directory. Run from the repository root.

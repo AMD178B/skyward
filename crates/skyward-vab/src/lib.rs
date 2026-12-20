@@ -81,16 +81,19 @@ pub fn current_slot() -> Result<Option<Slot>> {
 }
 
 /// Virtual A/B update phase as libsnapshot records it. Anything but `None`
-/// means dynamic partitions have live snapshots, and writing them would
-/// corrupt the pending update.
+/// blocks dynamic writes until the system has dealt with the update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotState {
     /// No update in flight.
     None,
-    /// An update is being written, or is written and waits to be booted.
+    /// An update transaction started but has not finished writing.
+    Writing,
+    /// Written and waiting for the new system to boot.
     Snapshotted,
     /// Snapshots are being merged back into the base partitions.
     Merging,
+    /// Data merged, but snapshot cleanup still requires a system boot.
+    NeedsReboot,
     /// The merge failed; Android has to recover it.
     MergeFailed,
     /// /metadata is not mounted, so the state cannot be read.
@@ -141,6 +144,12 @@ pub struct UpdateStatus {
     pub cow_op_merge_size: u32,
     #[prost(uint32, tag = "14")]
     pub num_worker_threads: u32,
+}
+
+impl UpdateStatus {
+    fn requires_snapuserd(&self) -> bool {
+        self.using_snapuserd || self.userspace_snapshots || self.legacy_snapuserd
+    }
 }
 
 /// Which of an update's snapshots are merged first: those of partitions
@@ -216,8 +225,10 @@ impl UpdateState {
     fn phase(self) -> SnapshotState {
         match self {
             UpdateState::None | UpdateState::MergeCompleted | UpdateState::Cancelled => SnapshotState::None,
-            UpdateState::Initiated | UpdateState::Unverified => SnapshotState::Snapshotted,
-            UpdateState::Merging | UpdateState::MergeNeedsReboot => SnapshotState::Merging,
+            UpdateState::Initiated => SnapshotState::Writing,
+            UpdateState::Unverified => SnapshotState::Snapshotted,
+            UpdateState::Merging => SnapshotState::Merging,
+            UpdateState::MergeNeedsReboot => SnapshotState::NeedsReboot,
             UpdateState::MergeFailed => SnapshotState::MergeFailed,
         }
     }
@@ -355,11 +366,17 @@ pub enum Standing {
     /// Its snapshots are compressed, which the system merges and a recovery
     /// that does not run snapuserd does not.
     Compressed,
+    /// Only Android can complete this update with the currently available mappings.
+    SystemOnly,
     /// Being merged, this share of the way, 0 to 1.
     Merging(f64),
-    /// The merge stopped for this reason; it goes on when the snapshots are
-    /// next mapped.
+    /// The system owns this merge. Local progress and merge controls do not apply.
+    SystemMerging,
+    /// Cleanup failed after the data was merged.
+    NeedsReboot,
+    /// The merge stopped for this reason.
     Failed(FailureCode),
+    UnspecifiedFailure(i32),
     /// Merged, with what the update left cleaned up when the system next
     /// starts.
     Merged,
@@ -367,24 +384,58 @@ pub enum Standing {
 
 /// Where an update stands for the phone running from `current`.
 pub fn standing(current: Slot) -> Result<Standing> {
+    Ok(standing_with_source(current)?.0)
+}
+
+/// Keep the slot indicator and state from the same locked read. Do not
+/// infer an opposite-slot target for a no-slot-switch transaction.
+pub fn standing_with_source(current: Slot) -> Result<(Standing, Option<Slot>)> {
     if !skyward_block::mount::is_mount_point(Path::new(METADATA))? {
-        return Ok(Standing::Unknown);
+        return Ok((Standing::Unknown, None));
     }
-    let Some(snaps) = snapshots::Snapshots::lock(false)? else { return Ok(Standing::None) };
+    let Some(snaps) = snapshots::Snapshots::lock(false)? else { return Ok((Standing::None, None)) };
     let update = snaps.update()?;
-    Ok(match state_of(&update)? {
+    let state = state_of(&update)?;
+    let in_place = snaps.without_slot_switch();
+    if in_place {
+        match state {
+            UpdateState::Unverified => return Ok((Standing::SystemOnly, None)),
+            UpdateState::Merging => return Ok((Standing::SystemMerging, None)),
+            _ => {}
+        }
+    }
+    let source = if matches!(state, UpdateState::None | UpdateState::Cancelled | UpdateState::Initiated) || in_place {
+        None
+    } else {
+        // A bad slot marker must not hide a recorded merge failure.
+        match snaps.source() {
+            Err(_) if matches!(state, UpdateState::MergeFailed | UpdateState::MergeNeedsReboot | UpdateState::MergeCompleted) => None,
+            value => value?,
+        }
+    };
+    Ok((describe_update(&update, current, source, || snaps.progress())?, source))
+}
+
+fn describe_update(update: &UpdateStatus, current: Slot, source: Option<Slot>, progress: impl FnOnce() -> Result<f64>) -> Result<Standing> {
+    let userspace = update.requires_snapuserd();
+    Ok(match state_of(update)? {
         UpdateState::None | UpdateState::Cancelled => Standing::None,
         UpdateState::Initiated => Standing::Writing,
-        UpdateState::Unverified => match snaps.side(current)? {
-            snapshots::Side::Target if update.using_snapuserd => Standing::Compressed,
-            snapshots::Side::Target => Standing::Waiting,
-            snapshots::Side::Source => Standing::Installed(current.other()),
-            snapshots::Side::Unknown => Standing::Writing,
+        UpdateState::Unverified => match source {
+            None => Standing::Unknown,
+            Some(slot) if slot == current => Standing::Installed(current.other()),
+            Some(_) if userspace => Standing::Compressed,
+            Some(_) => Standing::Waiting,
         },
-        UpdateState::Merging if update.using_snapuserd => Standing::Compressed,
-        UpdateState::Merging => Standing::Merging(snaps.progress()?),
-        UpdateState::MergeFailed => Standing::Failed(FailureCode::try_from(update.merge_failure_code).unwrap_or(FailureCode::Ok)),
-        UpdateState::MergeNeedsReboot | UpdateState::MergeCompleted => Standing::Merged,
+        UpdateState::Merging if userspace => Standing::SystemMerging,
+        UpdateState::Merging if source != Some(current.other()) => Standing::Unknown,
+        UpdateState::Merging => Standing::Merging(progress()?),
+        UpdateState::MergeFailed => match FailureCode::try_from(update.merge_failure_code) {
+            Ok(FailureCode::Ok) | Err(_) => Standing::UnspecifiedFailure(update.merge_failure_code),
+            Ok(code) => Standing::Failed(code),
+        },
+        UpdateState::MergeNeedsReboot => Standing::NeedsReboot,
+        UpdateState::MergeCompleted => Standing::Merged,
     })
 }
 
@@ -428,11 +479,43 @@ mod tests {
     #[test]
     fn update_states_map_to_phases() {
         assert_eq!(phase(&encoded(UpdateState::Unverified)), SnapshotState::Snapshotted);
-        assert_eq!(phase(&encoded(UpdateState::Initiated)), SnapshotState::Snapshotted);
+        assert_eq!(phase(&encoded(UpdateState::Initiated)), SnapshotState::Writing);
         assert_eq!(phase(&encoded(UpdateState::Merging)), SnapshotState::Merging);
-        assert_eq!(phase(&encoded(UpdateState::MergeNeedsReboot)), SnapshotState::Merging);
+        assert_eq!(phase(&encoded(UpdateState::MergeNeedsReboot)), SnapshotState::NeedsReboot);
         assert_eq!(phase(&encoded(UpdateState::MergeFailed)), SnapshotState::MergeFailed);
         assert_eq!(phase(&encoded(UpdateState::MergeCompleted)), SnapshotState::None);
+    }
+
+    #[test]
+    fn update_ui_preserves_slot_phase_and_failure() {
+        let view = |state, source, userspace, code| {
+            let update = UpdateStatus { state: state as i32, userspace_snapshots: userspace, merge_failure_code: code, ..Default::default() };
+            describe_update(&update, Slot::B, source, || Ok(0.75)).unwrap()
+        };
+        let a = Some(Slot::A);
+        assert_eq!(view(UpdateState::Unverified, None, false, 0), Standing::Unknown);
+        assert_eq!(view(UpdateState::Unverified, Some(Slot::B), false, 0), Standing::Installed(Slot::A));
+        assert_eq!(view(UpdateState::Unverified, a, false, 0), Standing::Waiting);
+        assert_eq!(view(UpdateState::Unverified, a, true, 0), Standing::Compressed);
+        assert_eq!(view(UpdateState::Merging, a, true, 0), Standing::SystemMerging);
+        assert_eq!(view(UpdateState::Merging, a, false, 0), Standing::Merging(0.75));
+        assert_eq!(view(UpdateState::Merging, Some(Slot::B), false, 0), Standing::Unknown);
+        assert_eq!(view(UpdateState::MergeFailed, a, false, 42), Standing::UnspecifiedFailure(42));
+        assert_eq!(view(UpdateState::MergeFailed, a, false, 0), Standing::UnspecifiedFailure(0));
+        assert_eq!(view(UpdateState::MergeFailed, a, false, 1), Standing::Failed(FailureCode::ReadStatus));
+        assert_eq!(view(UpdateState::MergeNeedsReboot, a, false, 0), Standing::NeedsReboot);
+        assert_eq!(view(UpdateState::MergeCompleted, a, false, 0), Standing::Merged);
+    }
+
+    #[test]
+    fn never_query_kernel_progress_for_a_userspace_merge() {
+        for (using_snapuserd, userspace_snapshots, legacy_snapuserd) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let status = UpdateStatus {
+                state: UpdateState::Merging as i32,
+                using_snapuserd, userspace_snapshots, legacy_snapuserd, ..Default::default()
+            };
+            assert_eq!(describe_update(&status, Slot::A, Some(Slot::B), || panic!("kernel progress")).unwrap(), Standing::SystemMerging);
+        }
     }
 
     #[test]

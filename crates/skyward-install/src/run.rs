@@ -447,6 +447,20 @@ pub fn require_unmapped_super() -> Result<()> {
     Ok(())
 }
 
+/// Refresh after every interactive wait. A missing mount after a previous
+/// installer may be recoverable, but failure to read the records never grants
+/// permission. RAM sideload has its own additional super-holder checks.
+fn pending_update() -> Option<Refusal> {
+    let state = remount_metadata().and_then(|()| skyward_vab::snapshot_state()).unwrap_or_else(|err| {
+        let _ = kmsg(&format!("install: cannot read /metadata OTA state: {err:#}"));
+        SnapshotState::Unknown
+    });
+    if state != SnapshotState::None {
+        let _ = kmsg(&format!("install refused: OTA state {state:?}, current slot {:?}", skyward_vab::current_slot()));
+    }
+    crate::pending(state)
+}
+
 /// Install the package being served, `size` bytes; `file_name` is the name
 /// of its file, where it is one on the phone.
 fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<&str>) -> Result<Done> {
@@ -486,9 +500,8 @@ fn install_system(ctx: &Context, contents: &skyward_systems::package::Contents) 
     if let Some(refusal) = short_of_charge(ctx.origin)? {
         return refused(refusal);
     }
-    let state = skyward_vab::snapshot_state()?;
-    if state != SnapshotState::None {
-        return refused(Refusal::Pending(state));
+    if let Some(reason) = pending_update() {
+        return refused(reason);
     }
     if !skyward_block::mount::is_mount_point(Path::new(DATA))? {
         return refused(Refusal::DataClosed);
@@ -514,6 +527,9 @@ fn install_system(ctx: &Context, contents: &skyward_systems::package::Contents) 
         Ok(other) => bail!("a system waiting for its size was told {other:?}"),
     };
     ensure!(sizes.contains(&size), "{size} bytes is not among the sizes offered, {sizes:?}");
+    if let Some(reason) = pending_update() {
+        return Ok(Done::Decided(Outcome::Refused(reason)));
+    }
     let program = Path::new("/").join(skyward_config::ramdisk::SYSTEM_INIT);
     let program = fs::read(&program).with_context(|| format!("read {}", program.display()))?;
     let mut zip = zip::ZipArchive::new(BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the package")?)).context("read the package")?;
@@ -595,9 +611,8 @@ fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Res
     if let Some(refusal) = short_of_charge(ctx.origin)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
-    let state = skyward_vab::snapshot_state()?;
-    if state != SnapshotState::None {
-        return Ok(Done::Decided(Outcome::Refused(Refusal::Pending(state))));
+    if let Some(reason) = pending_update() {
+        return Ok(Done::Decided(Outcome::Refused(reason)));
     }
     // The screen may have left the page before it heard the package came.
     if ctx.shared.cancelled() {
@@ -612,6 +627,9 @@ fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Res
             Ok(Command::Cancel) | Err(_) => return Ok(Done::Decided(Outcome::Cancelled)),
             Ok(other) => bail!("an update waiting to be agreed to was told {other:?}"),
         }
+    }
+    if let Some(reason) = pending_update() {
+        return Ok(Done::Decided(Outcome::Refused(reason)));
     }
     ctx.send(Event::Installing { version });
     let kept = hold(ctx, slot)?;
@@ -980,6 +998,9 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     if let Some(refusal) = short_of_charge(ctx.origin)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
+    if let Some(reason) = pending_update() {
+        return Ok(Done::Decided(Outcome::Refused(reason)));
+    }
     if ctx.options.signed {
         match verify_signature(ctx, size)? {
             Verdict::Signed => {}
@@ -1003,6 +1024,9 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
         }
     }
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
+    if let Some(reason) = pending_update() {
+        return Ok(Done::Decided(Outcome::Refused(reason)));
+    }
     extract_script()?;
     shell_at_sbin()?;
     let (kept, mapped) = if ram_sideload() {
@@ -1014,17 +1038,23 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
         let kept = hold(ctx, slot)?;
         installed_boot_set()?;
         detach_once(ctx)?;
-        let mapped = match skyward_vab::snapshot_state()? {
-            SnapshotState::None => skyward_vab::map_slot(slot)?,
-            state => {
-                let _ = kmsg(&format!("install: the slot's partitions stay unmapped while an update is in flight ({state:?})"));
-                SlotMaps::default()
-            }
-        };
+        // map_slot also rechecks snapshot state before making writable maps.
+        let mapped = skyward_vab::map_slot(slot)?;
         (kept, mapped)
     };
-    let mounted = skyward_block::mount::mount_ids()?;
-    let ran = run_binary(ctx);
+    let mounted = skyward_block::mount::mount_ids().or_else(|err| {
+        skyward_vab::unmap_slot(&mapped).with_context(|| format!("cannot inventory mounts ({err:#}) or release the installer maps"))?;
+        Err(err)
+    })?;
+    let ran = match pending_update() {
+        Some(reason) => {
+            if let Err(e) = clean_up(&mounted, &mapped) {
+                let _ = kmsg(&format!("install refused: map cleanup failed: {e:#}"));
+            }
+            return Ok(Done::Decided(Outcome::Refused(reason)));
+        }
+        None => run_binary(ctx),
+    };
     if let Err(e) = clean_up(&mounted, &mapped) {
         let _ = kmsg(&format!("install: not all the script left behind was taken away: {e:#}"));
     }

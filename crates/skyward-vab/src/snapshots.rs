@@ -264,7 +264,7 @@ impl Snapshots {
         })
     }
 
-    fn without_slot_switch(&self) -> bool {
+    pub(super) fn without_slot_switch(&self) -> bool {
         self.dir.join(WITHOUT_SLOT_SWITCH).exists()
     }
 
@@ -470,7 +470,7 @@ fn delete_snapshot(name: &str) -> Result<()> {
 pub fn map_snapshot(snaps: &Snapshots, md: &Metadata, devices: &[(u32, u32)], p: &Partition, status: &SnapshotStatus) -> Result<PathBuf> {
     let update = snaps.update()?;
     ensure!(
-        !status.using_snapuserd && !update.using_snapuserd,
+        !status.using_snapuserd && !update.requires_snapuserd(),
         "{}'s snapshot is compressed and served by snapuserd, which this recovery does not run",
         p.name
     );
@@ -565,8 +565,8 @@ pub enum Merge {
 pub fn initiate(snaps: &Snapshots, current: Slot, md: &Metadata, tell: &dyn Fn(MergeStatus) -> Result<()>) -> Result<()> {
     let mut update = snaps.update()?;
     ensure!(state_of(&update)? == UpdateState::Unverified, "the update has not been written all the way, or is merging already");
-    ensure!(snaps.side(current)? == Side::Target, "the phone runs from the slot the update came from, not the one it went to");
-    ensure!(!update.using_snapuserd, "the update's snapshots are compressed and served by snapuserd, which this recovery does not run");
+    ensure!(!snaps.without_slot_switch() && snaps.side(current)? == Side::Target, "the phone runs from the slot the update came from, not the one it went to");
+    ensure!(!update.requires_snapuserd(), "the update's snapshots are compressed and served by snapuserd, which this recovery does not run");
     let mut names = snaps.list()?;
     for name in names.iter().filter(|n| n.ends_with(current.suffix())) {
         ensure!(dm::status(name)?.is_some(), "{name} is not mapped, and everything has to merge at once");
@@ -662,7 +662,8 @@ pub fn check(snaps: &Snapshots, current: Slot, md: &Metadata, devices: &[(u32, u
         }
         other => return Ok(Merge::Idle(other)),
     }
-    ensure!(!update.using_snapuserd, "the update's snapshots are compressed and served by snapuserd, which this recovery does not run");
+    ensure!(!update.requires_snapuserd(), "the update's snapshots are compressed and served by snapuserd, which this recovery does not run");
+    ensure!(!snaps.without_slot_switch() && snaps.side(current)? == Side::Target, "not following a kernel merge outside its target slot");
     let (mut merging, mut needs_reboot, mut wrong_phase, mut cancelled) = (false, false, false, false);
     let mut failure = FailureCode::Ok;
     for name in snaps.list()?.iter().filter(|n| n.ends_with(current.suffix())) {
@@ -732,8 +733,7 @@ fn check_target(snaps: &Snapshots, md: &Metadata, devices: &[(u32, u32)], name: 
         // Found merged before its device could be mapped straight again:
         // cleaning up is tried once more.
         if state == PartState::MergeCompleted {
-            let _ = merged(md, devices, name, &status);
-            return Ok(Target::Merged);
+            return Ok(cleanup_result(name, merged(md, devices, name, &status)));
         }
         return Ok(Target::Failed(FailureCode::UnknownTargetType));
     };
@@ -756,10 +756,19 @@ fn check_target(snaps: &Snapshots, md: &Metadata, devices: &[(u32, u32)], name: 
     if snaps.write_status(&status).is_err() {
         return Ok(Target::Failed(FailureCode::WriteStatus));
     }
-    Ok(match merged(md, devices, name, &status) {
+    Ok(cleanup_result(name, merged(md, devices, name, &status)))
+}
+
+/// A previous pass may have recorded completion before teardown failed.
+/// Keep the reboot requirement until cleanup actually succeeds.
+fn cleanup_result(name: &str, result: Result<()>) -> Target {
+    match result {
         Ok(()) => Target::Merged,
-        Err(_) => Target::NeedsReboot,
-    })
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "snapshot {name} cleanup needs a reboot: {e:#}");
+            Target::NeedsReboot
+        }
+    }
 }
 
 /// Clean up after snapshot `name` merged all the way: its device is mapped
@@ -814,6 +823,14 @@ fn merge_second_phase(snaps: &Snapshots, current: Slot) -> FailureCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retrying_cleanup_still_requires_a_reboot_until_it_succeeds() {
+        for _ in 0..2 {
+            assert!(matches!(cleanup_result("system_a", Err(anyhow!("device busy"))), Target::NeedsReboot));
+        }
+        assert!(matches!(cleanup_result("system_a", Ok(())), Target::Merged));
+    }
 
     #[test]
     fn a_snapshots_status_line_is_read_as_the_kernel_writes_it() {

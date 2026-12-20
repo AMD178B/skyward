@@ -19,7 +19,7 @@ mod haptics;
 mod input;
 #[cfg(target_os = "android")]
 mod keys;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 mod merge;
 #[cfg(target_os = "android")]
 mod partwork;
@@ -519,6 +519,31 @@ fn lp(super_dev: &Path, slot: Option<u32>) -> Result<()> {
 fn module_folders(cfg: &DeviceConfig) -> Result<Vec<PathBuf>> {
     let mut dirs: Vec<PathBuf> = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<_>>()?;
     if cfg.device.codename != "marble" { return Ok(dirs); }
+    dirs.retain(|p| p != Path::new("/lib/modules"));
+    for base in ["vendor_dlkm", "vendor", "system_dlkm"] {
+        add_module_dirs(&mut dirs, &skyward_vab::mount_point(base));
+    }
+    Ok(marble_module_folders(cfg, dirs)?.0)
+}
+
+fn add_module_dirs(dirs: &mut Vec<PathBuf>, root: &Path) {
+    for path in [root.join("lib/modules"), root.join("flatten/lib/modules")] {
+        if !dirs.contains(&path) { dirs.push(path); }
+    }
+}
+
+// The original ramdisk may carry an extra model-specific 6.6 module
+// set. Match its own release, never select it just because the major and
+// minor match. This only determines search order; finit_module still
+// validates the actual module, including its signature where required.
+fn matches_embedded_release(dir: &Path, release: &str) -> bool {
+    std::fs::read(dir.join("dwc3-msm.ko")).is_ok_and(|bytes| {
+        bytes.split(|&b| b == 0).filter_map(|field| field.strip_prefix(b"vermagic="))
+            .any(|v| v.split(|&b| b == b' ').next() == Some(release.as_bytes()))
+    })
+}
+
+fn marble_module_folders(cfg: &DeviceConfig, dirs: Vec<PathBuf>) -> Result<(Vec<PathBuf>, usize)> {
     use std::os::unix::fs::MetadataExt;
     let running=std::fs::read_to_string("/proc/sys/kernel/osrelease")?;
     let release=running.trim();
@@ -532,17 +557,14 @@ fn module_folders(cfg: &DeviceConfig) -> Result<Vec<PathBuf>> {
         first.push(root.join("lib/modules").join(release));
     }
     first.push(PathBuf::from("/lib/modules"));
-    dirs.retain(|p|p!=Path::new("/lib/modules"));
     first.extend(dirs);
-    for base in ["vendor_dlkm","system_dlkm"] {
-        let where_=skyward_vab::mount_point(base);
-        for path in [where_.join("lib/modules"),where_.join("flatten/lib/modules")] {
-            if !first.contains(&path){first.push(path);}
-        }
+    let live = first.len();
+    let legacy = Path::new("/").join(ramdisk::MARBLE_FASTBOOT_MODULES);
+    if release.starts_with("6.6.") && matches_embedded_release(&legacy, release) {
+        first.push(legacy);
     }
-    if release=="6.6.144-4k-marble-r1" { first.push(Path::new("/").join(ramdisk::MARBLE_FASTBOOT_MODULES)); }
     first.push(PathBuf::from(if release.starts_with("5.10.") {"/lib/modules/5.10"} else {"/lib/modules/6.6"}));
-    Ok(first)
+    Ok((first, live))
 }
 
 /// Load `names` from the module sources the configuration lists.
@@ -1206,31 +1228,87 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
     }
 }
 
+// An unreadable update state is not permission to touch super.
+#[cfg(any(target_os = "android", test))]
+fn fastboot_driver_partitions(state: &Result<SnapshotState>) -> &'static [&'static str] {
+    match state {
+        Ok(SnapshotState::None) => &["vendor_dlkm", "vendor", "system_dlkm"],
+        _ => &[],
+    }
+}
+
+// Use only private read-only mappings of this slot, with a second
+// snapshot check in map_whole. Never mount or unmap a pre-existing dm
+// device. The bounded recursion releases each mapping even on load error.
+#[cfg(target_os = "android")]
+fn fastboot_drivers(cfg: &DeviceConfig, slot: skyward_vab::Slot, parts: &[&str], mut dirs: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    use skyward_block::{dm, mount};
+
+    let (search, live) = marble_module_folders(cfg, dirs.clone())?;
+    // The series fallback and old embedded set come last. Consult more
+    // of this slot only when the live sources lack a driver or dependency.
+    if parts.is_empty() || skyward_modules::priority_plan(&search[..live], &cfg.modules.load, &Default::default()).is_ok() {
+        let _ = skyward_sys::kmsg(&format!("Marble Fastbootd module search: {search:?}"));
+        return load_configured_modules(cfg, &search, &cfg.modules.load);
+    }
+    let (part, more) = (parts[0], &parts[1..]);
+    let source = format!("{part}{}", slot.suffix());
+    let name = format!("skyward-fb-{source}");
+    if dm::status(&source)?.is_some() {
+        let _ = skyward_sys::kmsg(&format!("Marble Fastbootd skipping existing mapping {source}"));
+        return fastboot_drivers(cfg, slot, more, dirs);
+    }
+    anyhow::ensure!(dm::status(&name)?.is_none(), "stale Fastbootd driver mapping {name}");
+    let point = tempfile::Builder::new().prefix("skyward-fb-").tempdir_in("/tmp")?;
+    let whole = match skyward_vab::map_whole(slot, part, &name, true) {
+        Ok(whole) => whole,
+        Err(e) => {
+            let _ = skyward_sys::kmsg(&format!("Marble Fastbootd {source} unavailable: {e:#}"));
+            anyhow::ensure!(dm::status(&name)?.is_none(), "{name} left mapped after {e:#}");
+            return fastboot_drivers(cfg, slot, more, dirs);
+        }
+    };
+    let result = match mount::mount_ro(&whole.device, point.path()) {
+        Ok(fs) => {
+            // Never run TempDir's recursive cleanup over a mounted tree.
+            let point = point.keep();
+            let _ = skyward_sys::kmsg(&format!("Marble Fastbootd {source} read-only at {} ({fs})", point.display()));
+            add_module_dirs(&mut dirs, &point);
+            let loaded = fastboot_drivers(cfg, slot, more, dirs.clone());
+            if let Err(e) = mount::umount(&point) {
+                let _ = skyward_sys::kmsg(&format!("Marble Fastbootd driver load: {loaded:?}"));
+                return Err(e).with_context(|| format!("refusing Fastbootd while {name} remains mounted"));
+            }
+            let _ = std::fs::remove_dir(&point);
+            Some(loaded)
+        }
+        Err(e) => {
+            let _ = skyward_sys::kmsg(&format!("Marble Fastbootd cannot mount {source}: {e:#}"));
+            None
+        }
+    };
+    if let Some(Err(e)) = &result {
+        let _ = skyward_sys::kmsg(&format!("Marble Fastbootd driver load: {e:#}"));
+    }
+    skyward_vab::unmap_whole(&whole)?;
+    anyhow::ensure!(dm::status(&name)?.is_none(), "temporary driver mapping {name} is still busy");
+    match result {
+        Some(loaded) => loaded,
+        None => fastboot_drivers(cfg, slot, more, dirs),
+    }
+}
+
 #[cfg(target_os = "android")]
 fn prepare_marble_fastboot(cfg: &DeviceConfig) -> Result<()> {
     // Read only this slot's drivers. Do not leave a new mapping behind
     // when fastbootd starts, and never create a snapshot here.
     std::fs::write(FIRMWARE_FALLBACK, "1").with_context(|| format!("write 1 to {FIRMWARE_FALLBACK}"))?;
     if let Some(firmware) = &cfg.firmware { mount_firmware(&firmware.partition)?; }
-    let slot=booted_slot()?;
-    let mut mounted=None;
-    if matches!(skyward_vab::snapshot_state(),Ok(SnapshotState::None)) {
-        for part in ["vendor_dlkm","vendor"] {
-            let name=format!("{part}{}",slot.suffix());
-            if !matches!(skyward_block::dm::status(&name),Ok(None)) {continue;}
-            match skyward_vab::mount_one(slot,part) {
-                Ok(_) => {mounted=Some(part);break;}
-                Err(e) => {let _=skyward_sys::kmsg(&format!("{name} unavailable: {e:#}"));}
-            }
-        }
-    }
-    let result=load_modules(cfg,&cfg.modules.load);
-    if let Some(part)=mounted {
-        skyward_vab::unmount_one(slot,part)?;
-        anyhow::ensure!(skyward_block::dm::status(&format!("{part}{}",slot.suffix()))?.is_none(),
-            "temporary driver mapping is still busy");
-    }
-    for path in result? {
+    let slot = booted_slot()?;
+    let state = skyward_vab::snapshot_state();
+    let parts = fastboot_driver_partitions(&state);
+    let _ = skyward_sys::kmsg(&format!("Marble Fastbootd slot {slot:?}, snapshot {state:?}, allowed sources {parts:?}"));
+    for path in fastboot_drivers(cfg, slot, parts, Vec::new())? {
         skyward_sys::kmsg(&format!("Marble Fastbootd loaded {}", path.display()))?;
     }
     skyward_sys::ueventd::apply()?;
@@ -1448,4 +1526,69 @@ fn modules(source: &str) -> Result<()> {
         println!("  {m}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod marble_fastboot_tests {
+    use super::*;
+
+    #[test]
+    fn only_confirmed_idle_allows_read_only_driver_maps() {
+        assert_eq!(fastboot_driver_partitions(&Ok(SnapshotState::None)), ["vendor_dlkm", "vendor", "system_dlkm"]);
+        for state in [
+            SnapshotState::Writing, SnapshotState::Snapshotted, SnapshotState::Merging,
+            SnapshotState::NeedsReboot, SnapshotState::MergeFailed, SnapshotState::Unknown,
+        ] {
+            assert!(fastboot_driver_partitions(&Ok(state)).is_empty());
+        }
+        assert!(fastboot_driver_partitions(&Err(anyhow!("unreadable"))).is_empty());
+    }
+
+    #[test]
+    fn embedded_driver_release_is_exact_not_a_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("dwc3-msm.ko");
+        for release in ["6.6.144-4k-marble-r1", "6.6.165-4k-marble-r1"] {
+            std::fs::write(&marker, format!("\0vermagic={release} SMP preempt modversions\0")).unwrap();
+            assert!(matches_embedded_release(dir.path(), release));
+            assert!(!matches_embedded_release(dir.path(), "6.6"));
+            assert!(!matches_embedded_release(dir.path(), &format!("{release}-other")));
+        }
+        std::fs::write(&marker, b"badmodule").unwrap();
+        assert!(!matches_embedded_release(dir.path(), "6.6"));
+    }
+
+    #[test]
+    fn both_driver_profiles_resolve_without_super_and_prefer_dynamic_files() {
+        for (config, graph) in [
+            (include_str!("../../../profiles/marble-510.toml"), include_str!("../../../profiles/stock/modules.dep")),
+            (include_str!("../../../devices/marble.toml"), include_str!("../../../profiles/run6/modules.dep")),
+        ] {
+            let cfg = DeviceConfig::parse(config).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let files = root.path().join("static");
+            std::fs::create_dir(&files).unwrap();
+            std::fs::write(files.join("modules.dep"), graph).unwrap();
+            for name in skyward_modules::parse_dep(&files).unwrap().deps.keys() {
+                std::fs::write(files.join(name), []).unwrap();
+            }
+            let plan = |dirs: &[PathBuf]| skyward_modules::priority_plan(dirs, &cfg.modules.load, &Default::default()).unwrap();
+            let standalone = plan(std::slice::from_ref(&files));
+            let mut dirs = Vec::new();
+            add_module_dirs(&mut dirs, root.path());
+            std::fs::create_dir_all(&dirs[1]).unwrap();
+            std::fs::write(dirs[1].join("modules.dep"), graph).unwrap();
+            for name in ["dwc3-msm.ko", "msm_drm.ko"] {
+                assert!(standalone.contains(&files.join(name)));
+                std::fs::write(dirs[1].join(name), []).unwrap();
+            }
+            dirs.push(files.clone());
+            let selected = plan(&dirs);
+            assert_eq!(selected.len(), standalone.len());
+            for name in ["dwc3-msm.ko", "msm_drm.ko"] {
+                assert!(selected.contains(&dirs[1].join(name)));
+                assert!(!selected.contains(&files.join(name)));
+            }
+        }
+    }
 }

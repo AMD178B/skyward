@@ -224,6 +224,7 @@ pub struct State {
     /// Where an update the system installed stands, as the runtime last
     /// read it.
     pub update: Standing,
+    pub update_source: Option<Slot>,
     /// The WLAN, as the runtime last told it; none on a phone whose WLAN the
     /// recovery does not bring up.
     pub wlan: Option<Wlan>,
@@ -355,6 +356,7 @@ impl Default for State {
             fs_action: FsAction::Repair,
             part_work: None,
             update: Standing::None,
+            update_source: None,
             wlan: None,
             wlan_on: false,
             saved: SavedNetworks::default(),

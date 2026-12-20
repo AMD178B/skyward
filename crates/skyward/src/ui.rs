@@ -1145,6 +1145,24 @@ fn read_mounts(services: &[Service]) -> Result<Vec<skyward_ui::app::MountRow>> {
     Ok(rows)
 }
 
+/// Keep the recovery usable even if update records are damaged. Installation
+/// rechecks the actual state and never authorizes writes from this UI cache.
+fn display_update(slot: skyward_vab::Slot) -> (Standing, Option<skyward_vab::Slot>) {
+    let read = || -> Result<_> {
+        let (standing, source) = skyward_vab::standing_with_source(slot)?;
+        let shown = match standing {
+            Standing::Waiting if !skyward_vab::snapshots_mapped(slot)? => Standing::SystemOnly,
+            Standing::Merging(_) if !skyward_vab::snapshots_mapped(slot)? => Standing::SystemMerging,
+            other => other,
+        };
+        Ok((shown, source))
+    };
+    read().unwrap_or_else(|err| {
+        let _ = skyward_sys::kmsg(&format!("cannot inspect OTA records: {err:#}"));
+        (Standing::Unknown, None)
+    })
+}
+
 /// What the phone's boot control holds of the slots, or why it cannot be
 /// asked.
 fn read_slots() -> Result<skyward_vab::BootSlots, String> {
@@ -1804,14 +1822,7 @@ impl<'a> Pages<'a> {
             skyward_sys::kmsg(&format!("the port did not take file transfer: {e:#}"))?;
             self.app.report(&format!("{e:#}"), monotonic_ms());
         }
-        if let Some(slot) = self.info.slot {
-            let standing = skyward_vab::standing(slot)?;
-            if matches!(standing, Standing::Merging(_)) && skyward_vab::snapshots_mapped(slot)? {
-                skyward_sys::kmsg("the update's merge goes on")?;
-                self.merger = Some(merge::Merger::start(slot, false)?);
-            }
-            self.app.set_update(standing);
-        }
+        self.refresh_merge(true)?;
         // Without the bundle of the vendor interface's libraries the
         // supplicant does not start, and the WLAN page says why. The WLAN
         // comes on where its switch was left on at the start before, and
@@ -2442,6 +2453,28 @@ impl Pages<'_> {
         }
     }
 
+    /// fastbootd owns metadata until USB has returned to recovery. Never
+    /// start a second merge worker or offer one without mapped snapshots.
+    fn refresh_merge(&mut self, follow: bool) -> Result<()> {
+        if self.fastboot || self.merger.is_some() {
+            return Ok(());
+        }
+        let Some(slot) = self.info.slot else {
+            self.app.state.update_source = None;
+            self.app.set_update(Standing::Unknown);
+            return Ok(());
+        };
+        let (standing, source) = display_update(slot);
+        self.app.state.update_source = source;
+        if follow && matches!(standing, Standing::Merging(_)) {
+            skyward_sys::kmsg("the update's merge goes on")?;
+            self.merger = Some(merge::Merger::start(slot, false)?);
+        }
+        self.app.set_update(standing);
+        self.app.refresh();
+        Ok(())
+    }
+
     /// What the merge followed told.
     fn merge_told(&mut self, now: u64) -> Result<()> {
         let Some(m) = &self.merger else { return Ok(()) };
@@ -2450,17 +2483,25 @@ impl Pages<'_> {
             match ev {
                 merge::Event::Looked(look) => {
                     eprintln!("merge {look:?}");
-                    self.app.set_update(match look {
+                    let standing = match look {
                         Merge::Going(done) => Standing::Merging(done),
-                        Merge::Done | Merge::NeedsReboot => Standing::Merged,
+                        Merge::Done => Standing::Merged,
+                        Merge::NeedsReboot => Standing::NeedsReboot,
                         Merge::Failed(code) => Standing::Failed(code),
-                        Merge::Cancelled | Merge::Idle(_) => skyward_vab::standing(slot)?,
-                    });
+                        Merge::Cancelled | Merge::Idle(_) => {
+                            let (standing, source) = display_update(slot);
+                            self.app.state.update_source = source;
+                            standing
+                        }
+                    };
+                    self.app.set_update(standing);
                 }
                 merge::Event::Failed(why) => {
                     skyward_sys::kmsg(&format!("the update did not merge: {why}"))?;
                     self.app.report(&skyward_ui::fmt::merge_failed(self.app.state.lang, &why), now);
-                    self.app.set_update(skyward_vab::standing(slot)?);
+                    let (standing, source) = display_update(slot);
+                    self.app.state.update_source = source;
+                    self.app.set_update(standing);
                 }
             }
         }
@@ -2998,11 +3039,7 @@ impl Pages<'_> {
             }
             Effect::StopBackup => self.backuper.as_ref().context("there is no backup or restore to stop")?.stop(),
             Effect::ReadUpdate => {
-                let slot = self.info.slot.context("only an A/B phone has an update to merge")?;
-                // A merge followed tells where it stands itself.
-                if self.merger.is_none() {
-                    self.app.set_update(skyward_vab::standing(slot)?);
-                }
+                self.refresh_merge(false)?;
                 // An update in the other slot starts with that slot,
                 // which a system's updater may not have set yet.
                 self.app.set_boot_slots(read_slots());
@@ -3010,6 +3047,7 @@ impl Pages<'_> {
             Effect::Merge => {
                 ensure!(self.merger.is_none(), "the update is being merged already");
                 let slot = self.info.slot.context("only an A/B phone merges an update")?;
+                ensure!(!self.fastboot && display_update(slot).0 == Standing::Waiting, "update state changed or snapshots are not mapped");
                 skyward_sys::kmsg("merging the update, as the update page asked")?;
                 self.merger = Some(merge::Merger::start(slot, true)?);
             }
@@ -3493,6 +3531,7 @@ impl Pages<'_> {
         read_details(self.cfg, &mut self.info, &mut self.unread.details, &mut self.app)?;
         self.fastboot = false;
         self.app.enter_recovery();
+        self.refresh_merge(true)?;
         if let Some(w) = self.systems_worker.as_mut() {
             w.send(systems::Task::Resume);
         }

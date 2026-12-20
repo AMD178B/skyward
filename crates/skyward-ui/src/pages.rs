@@ -2625,11 +2625,21 @@ pub fn update(cx: &Ctx) -> Frame {
     let mut c = long_page(cx);
     let top = t.m.content_top;
     let mut out = Vec::new();
+    let slots = s.update_source.map(|source| {
+        let path = format!("{} → {}", source.letter(), source.other().letter());
+        match i.slot {
+            Some(slot) => format!("{path} · {}", texts::flash::current_slot(l, slot.letter())),
+            None => path,
+        }
+    });
     if let Standing::Merging(done) = s.update {
         let share = done as f32;
         let detail = texts::common::share_done(l, percent(share));
         let y = widgets::progress_card(&mut c, t, f, top, l.pick(texts::snapshot::MERGING), &detail, Some(share));
-        let y = widgets::footnote(&mut c, t, f, y, l.pick(texts::update::MERGING_NOTE));
+        let mut y = widgets::footnote(&mut c, t, f, y, l.pick(texts::update::MERGING_NOTE));
+        if let Some(path) = slots {
+            y = widgets::info_card(&mut c, t, f, y, &[(l.pick(texts::update::standing::SLOTS), path)]);
+        }
         return Frame::new(t, fit(c, t, y), out, l.pick(texts::page::UPDATE), top);
     }
     let mut y = top;
@@ -2650,7 +2660,7 @@ pub fn update(cx: &Ctx) -> Frame {
     let color = match s.update {
         Standing::None => SLATE,
         Standing::Merged => GREEN,
-        Standing::Failed(_) | Standing::Unknown => RED,
+        Standing::Failed(_) | Standing::UnspecifiedFailure(_) | Standing::Unknown => RED,
         _ => ORANGE,
     };
     let mut row = Row::new(title).icon(color, Icon::Layers).trail(Trail::None);
@@ -2660,6 +2670,9 @@ pub fn update(cx: &Ctx) -> Frame {
     let merging = l.pick(texts::update::MERGING);
     y = if y == top { widgets::section_first(&mut c, t, f, y, merging) } else { widgets::section(&mut c, t, f, y, merging) };
     y = widgets::list(&mut c, t, f, y, &[row]).bottom;
+    if let Some(path) = slots {
+        y = widgets::info_card(&mut c, t, f, y, &[(l.pick(texts::update::standing::SLOTS), path)]);
+    }
     if s.update == Standing::Waiting {
         let (label, danger) = confirm_label(Confirm::Merge, cx.state);
         let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);

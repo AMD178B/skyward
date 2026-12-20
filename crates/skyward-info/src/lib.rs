@@ -104,7 +104,7 @@ impl DeviceInfo {
             storage: None,
             battery,
             slot: None,
-            snapshot: SnapshotState::None,
+            snapshot: SnapshotState::Unknown,
             boot: Boot { unlocked: None, verified: None },
         }
     }
@@ -359,7 +359,10 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         },
         battery,
         slot: skyward_vab::current_slot()?,
-        snapshot: skyward_vab::snapshot_state()?,
+        snapshot: skyward_vab::snapshot_state().unwrap_or_else(|error| {
+            let _ = skyward_sys::kmsg(&format!("cannot determine snapshot state: {error:#}"));
+            SnapshotState::Unknown
+        }),
         boot: Boot { unlocked, verified: skyward_block::boot_param("androidboot.verifiedbootstate")? },
     })
 }
