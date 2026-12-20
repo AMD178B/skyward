@@ -208,10 +208,11 @@ pub fn depmod(dir: &Path) -> Result<()> {
                 .split(',')
                 .filter(|s| !s.is_empty())
             {
-                if let Some(f) = names.get(&canonical(m)) {
-                    if f != n && !list.contains(f) {
-                        list.push(f.clone())
-                    }
+                if let Some(f) = names.get(&canonical(m))
+                    && f != n
+                    && !list.contains(f)
+                {
+                    list.push(f.clone())
                 }
             }
         }

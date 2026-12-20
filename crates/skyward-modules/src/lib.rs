@@ -278,7 +278,7 @@ mod tests {
             Some("dsi_display0=qcom,mdss_dsi_m16t_36_0d_0b_dsc_vid: oled_wp=0000000000000000 debugpolicy=0x20")
         );
         // Another module gets none of them.
-        assert!(s.get("dwc3_msm").is_none());
+        assert!(!s.contains_key("dwc3_msm"));
     }
 
     #[test]

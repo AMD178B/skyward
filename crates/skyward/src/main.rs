@@ -718,12 +718,12 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     // is said only there, and the log kept at startup was taken before any
     // of this ran.
     #[cfg(target_os = "android")]
-    if Path::new("/skyward-diag").exists() {
-        if let Ok(text) = skyward_sys::kernel_log() {
-            let kernel = Path::new("/metadata/skyward-kernel.log");
-            let _ = std::fs::write(kernel, &text);
-            let _ = skyward_sys::kmsg(&format!("the kernel's log after the modules loaded kept in {}", kernel.display()));
-        }
+    if Path::new("/skyward-diag").exists()
+        && let Ok(text) = skyward_sys::kernel_log()
+    {
+        let kernel = Path::new("/metadata/skyward-kernel.log");
+        let _ = std::fs::write(kernel, &text);
+        let _ = skyward_sys::kmsg(&format!("the kernel's log after the modules loaded kept in {}", kernel.display()));
     }
     // The SPI bus and the touch driver's own device are said plainly: a
     // driver that loaded but did not bind to its device is why a recovery
