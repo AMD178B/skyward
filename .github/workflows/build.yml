@@ -1,9 +1,8 @@
 name: Build
 
-# Every push is linted and tested, and the recovery is built for every
-# device in devices/, each image zipped. A tag starting with v publishes
-# those zips as a release, each shown as the phone it is for. Run by hand,
-# it can build for one device alone.
+# Branch pushes test the workspace and build the tools. Stock-device images
+# are opt-in (manual run or version tag). Marble uses a separate, local
+# marble-refresh base and signed module inputs. See docs/marble-recovery.md.
 on:
   push:
     branches: ["**"]
@@ -11,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       device:
-        description: The codename of the one device to build for; every device when empty
+        description: Stock device codename, blank for all stock devices, marble for tools only
         required: false
         default: ""
 
@@ -68,17 +67,20 @@ jobs:
         run: cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward
       # It runs as a second system's first program, before any library is
       # there to load.
-      - name: Build the second system's first program, static
+      - name: Build system-init and the Marble early boot tools, static
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward-system-init --target-dir target/system-init
+        run: >-
+          cargo ndk -t arm64-v8a --platform 30 build --locked --release
+          -p skyward-system-init -p skyward-install --bin system-init --bin skyward-tools
+          --target-dir target/system-init
       - name: Build the packer
         run: cargo build --locked --release -p skyward-pack
       - name: Gather them
         run: |
           mkdir tools
           cp target/aarch64-linux-android/release/skyward target/release/skyward-pack tools/
-          cp target/system-init/aarch64-linux-android/release/system-init tools/
+          cp target/system-init/aarch64-linux-android/release/{system-init,skyward-tools} tools/
       - uses: actions/upload-artifact@v7
         with:
           name: tools
@@ -88,6 +90,7 @@ jobs:
 
   devices:
     name: List the devices
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.device != 'marble')
     runs-on: ubuntu-24.04
     outputs:
       devices: ${{ steps.list.outputs.devices }}
@@ -97,16 +100,20 @@ jobs:
         env:
           DEVICE: ${{ inputs.device }}
         run: |
-          if [ -n "$DEVICE" ]; then
-            test -f "devices/$DEVICE.toml"
-            echo "devices=$(jq -nc --arg device "$DEVICE" '[$device]')" >> "$GITHUB_OUTPUT"
-          else
-            echo "devices=$(basename -s .toml devices/*.toml | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
-          fi
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          from pathlib import Path
+          stock = sorted(p.stem for p in Path("devices").glob("*.toml") if p.stem != "marble")
+          selected = os.environ.get("DEVICE")
+          if selected and selected not in stock:
+              raise SystemExit("Unknown stock device")
+          print("devices=" + json.dumps([selected] if selected else stock))
+          PY
 
   recovery:
     name: Recovery for ${{ matrix.device }}
     needs: [tools, devices]
+    if: success() && needs.devices.result == 'success'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -198,6 +205,7 @@ jobs:
           zips=()
           for config in devices/*.toml; do
             device=$(basename "$config" .toml)
+            if [ "$device" = marble ]; then continue; fi
             model=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["device"]["model"])' "$config")
             zip=$(ls images/skyward-"$GITHUB_REF_NAME"-"$device"-*.zip)
             zips+=("$zip#$model ($device)")
