@@ -105,6 +105,19 @@ mod tests {
     use crate::app::testing::*;
 
     #[test]
+    fn cancellation_requires_a_verified_empty_update_and_a_swipe() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Advanced, W, H, PPD);
+        app.set_update(Standing::Writing);
+        tap(&mut app, &f, &i, Action::Open(Screen::Update));
+        assert!(!app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Confirm(Confirm::RetireEmpty)));
+        app.state.can_retire = true;
+        app.refresh();
+        assert_eq!(swipe(&mut app, &f, &i, Confirm::RetireEmpty), vec![Effect::RetireEmpty]);
+        assert!(!app.state.can_retire);
+    }
+
+    #[test]
     fn an_update_waiting_in_the_slot_merges_with_a_swipe_and_shows_how_far_it_has_come() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Advanced, W, H, PPD);

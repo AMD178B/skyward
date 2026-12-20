@@ -189,7 +189,7 @@ older_android = "This backup's data partition is from Android {was}, and this ph
 [update.standing]
 records_unread = "Couldn't read the update's records in /metadata"
 not_written = "The update isn't fully written"
-goes_on_in_system = "Installing goes on once the system starts"
+goes_on_in_system = "Check update progress in Android first"
 installed = "Update installed"
 starts_and_merges = "After a reboot the new system starts from slot {slot}, and merges once it has started"
 reboot_from_system = "Reboot from the system's System update to start slot {slot}'s new system"
@@ -649,6 +649,7 @@ not_kept = "Kept screenshots couldn't go to the gallery: {why}"
 
 # The swipe-to-confirm controls.
 [confirm]
+retire_empty = "Slide to cancel empty update"
 install = "Slide to install"
 repair = "Slide to repair"
 change = "Slide to change"

@@ -564,6 +564,7 @@ failed = "Screenshot konnte nicht gespeichert werden: {why}"
 not_kept = "Aufbewahrte Screenshots kamen nicht in die Galerie: {why}"
 
 [confirm]
+retire_empty = "Leeres Update abbrechen"
 install = "Zum Installieren schieben"
 repair = "Zum Reparieren schieben"
 change = "Zum Ändern schieben"

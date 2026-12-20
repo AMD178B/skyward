@@ -931,6 +931,13 @@ impl App {
                     fx.push(Effect::FactoryReset { keep, systems: self.state.keeps_systems() });
                 }
             }
+            Confirm::RetireEmpty => {
+                if self.state.can_retire && self.state.update == Standing::Writing {
+                    self.state.can_retire = false;
+                    self.refresh();
+                    fx.push(Effect::RetireEmpty);
+                }
+            }
             Confirm::Merge => {
                 if self.state.update == Standing::Waiting {
                     self.state.update = Standing::Merging(0.0);

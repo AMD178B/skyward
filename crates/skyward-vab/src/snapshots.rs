@@ -164,6 +164,81 @@ impl Snapshots {
         Ok(Snapshots { dir: dir.into(), exclusive, _lock: lock })
     }
 
+    // An interrupted BeginUpdate alone does not prove the update is stale.
+    // Accept only the bare state, not a protobuf with extra/unknown fields.
+    #[cfg(any(target_os = "android", test))]
+    fn bare_initiated(&self) -> Result<()> {
+        let path = self.dir.join(STATE);
+        ensure!(fs::symlink_metadata(&path)?.is_file(), "not a regular OTA record");
+        let bytes = fs::read(path)?;
+        ensure!(bytes == [8, 1] || bytes == b"initiated", "not a bare Initiated record");
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            match entry.file_name().to_str() {
+                Some(STATE) => (),
+                Some("skyward") if entry.file_type()?.is_dir() => (),
+                Some(SNAPSHOTS) if entry.file_type()?.is_dir() => {
+                    ensure!(fs::read_dir(entry.path())?.next().is_none(), "snapshot records present");
+                }
+                _ => bail!("other OTA metadata present: {:?}", entry.file_name()),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn archive(&self) -> Result<()> {
+        ensure!(self.exclusive, "exclusive lock required");
+        self.bare_initiated()?;
+        // Never replace an earlier backup. Both paths are on /metadata.
+        let backup = self.dir.join("skyward-initiated-backup");
+        fs::create_dir(&backup)?;
+        fs::rename(self.dir.join(STATE), backup.join(STATE))?;
+        File::open(backup)?.sync_all()?;
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn idle_slot(slot: Slot, slots: crate::BootSlots, status: MergeStatus) -> bool {
+        let i = slot.number() as usize;
+        slots.active == slot && slots.bootable[i] && slots.successful[i] && status == MergeStatus::None
+    }
+
+    /// Called in recovery only, first for display and again under exclusive
+    /// lock after explicit confirmation. No COW, LP or boot-control writes.
+    #[cfg(target_os = "android")]
+    pub fn empty_update(slot: Slot, commit: bool, control: &crate::boot::BootControl<'_>) -> Result<()> {
+        ensure!(crate::current_slot()? == Some(slot) && crate::snapshot_state()? == crate::SnapshotState::Writing, "OTA state changed");
+        let snaps = Self::lock(commit)?.context("OTA directory missing")?;
+        snaps.bare_initiated()?;
+        let absent = |p: &Path| matches!(fs::symlink_metadata(p), Err(e) if e.kind() == ErrorKind::NotFound);
+        let images = Path::new(IMAGES).parent().context("missing image path")?;
+        if !absent(images) {
+            ensure!(fs::symlink_metadata(images)?.is_dir() && fs::read_dir(images)?.next().is_none(), "OTA images present");
+        }
+        for copy in [Slot::A, Slot::B] {
+            let md = skyward_lp::read(&Path::new(BY_NAME).join("super"), copy.number())?;
+            ensure!(md.damaged.is_empty(), "damaged super metadata");
+            ensure!(!md.groups.iter().any(|g| g.name == COW_GROUP)
+                && !md.partitions.iter().any(|p| p.name.contains("-cow")), "super contains COW records");
+        }
+        for dev in fs::read_dir("/sys/block")? {
+            let dev = dev?;
+            if dev.file_name().as_encoded_bytes().starts_with(b"dm-") {
+                let name = fs::read_to_string(dev.path().join("dm/name"))?;
+                ensure!(!name.contains("-cow") && !dm::table(name.trim())?.iter().any(|line|
+                    line.kind.starts_with("snapshot") || line.kind == "user"), "snapshot mapping present");
+            }
+        }
+        ensure!(Self::idle_slot(slot, control.slots()?, control.merge_status()?),
+            "boot control does not confirm an idle successful slot");
+        if commit {
+            snaps.archive()?;
+        }
+        Ok(())
+    }
+
     /// The update's whole status.
     pub fn update(&self) -> Result<UpdateStatus> {
         read_status(&self.dir)
@@ -915,6 +990,67 @@ mod tests {
         snaps.write_status(&SnapshotStatus { cow_partition_size: 0, ..written }).unwrap();
         assert_eq!(snaps.live(&updated).unwrap(), None, "a snapshot with nowhere to keep its changes is not one");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn empty_record_requires_a_successful_current_slot_and_no_merge() {
+        for slot in [Slot::A, Slot::B] {
+            let mut slots = crate::BootSlots { active: slot, bootable: [true; 2], successful: [true; 2] };
+            assert!(Snapshots::idle_slot(slot, slots, MergeStatus::None));
+            for status in [MergeStatus::Unknown, MergeStatus::Merging, MergeStatus::Snapshotted, MergeStatus::Cancelled] {
+                assert!(!Snapshots::idle_slot(slot, slots, status));
+            }
+            let i = slot.number() as usize;
+            slots.successful[i] = false;
+            assert!(!Snapshots::idle_slot(slot, slots, MergeStatus::None));
+            slots.successful[i] = true;
+            slots.bootable[i] = false;
+            assert!(!Snapshots::idle_slot(slot, slots, MergeStatus::None));
+            slots.bootable[i] = true;
+            slots.active = if slot == Slot::A { Slot::B } else { Slot::A };
+            assert!(!Snapshots::idle_slot(slot, slots, MergeStatus::None));
+        }
+    }
+
+    #[test]
+    fn only_a_bare_record_can_be_archived() {
+        let root = scratch("bare");
+        let dir = root.join("ota");
+        fs::create_dir(&dir).unwrap();
+        let state = dir.join(STATE);
+        let snaps = Snapshots::lock_in(&dir, true).unwrap();
+        for bytes in [b"merging".as_slice(), b"unverified", &[8, 1, 16, 1], &[8, 5], b""] {
+            fs::write(&state, bytes).unwrap();
+            assert!(snaps.archive().is_err());
+            assert_eq!(fs::read(&state).unwrap(), bytes);
+        }
+        fs::write(&state, b"initiated").unwrap();
+        assert!(snaps.bare_initiated().is_ok());
+        fs::write(&state, [8, 1]).unwrap();
+        fs::create_dir(dir.join(SNAPSHOTS)).unwrap();
+        fs::create_dir(dir.join("skyward")).unwrap();
+        assert!(snaps.bare_initiated().is_ok());
+        drop(snaps);
+        let shared = Snapshots::lock_in(&dir, false).unwrap();
+        assert!(shared.archive().is_err());
+        drop(shared);
+        let snaps = Snapshots::lock_in(&dir, true).unwrap();
+        snaps.archive().unwrap();
+        assert_eq!(snaps.state().unwrap(), UpdateState::None);
+        fs::write(&state, b"initiated").unwrap();
+        assert!(snaps.archive().is_err());
+        assert_eq!(fs::read(dir.join("skyward-initiated-backup/state")).unwrap(), [8, 1]);
+
+    }
+
+    #[test]
+    fn ota_markers_prevent_cancellation() {
+        for marker in [SOURCE, WITHOUT_SLOT_SWITCH, "rollback-indicator", "unknown", "snapshots/system_a"] {
+            let dir = scratch(&marker.replace('/', "-"));
+            fs::write(dir.join(STATE), [8, 1]).unwrap();
+            fs::write(dir.join(marker), []).unwrap();
+            assert!(Snapshots::lock_in(&dir, true).unwrap().bare_initiated().is_err());
+        }
     }
 
     #[test]

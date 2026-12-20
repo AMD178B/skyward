@@ -1329,6 +1329,8 @@ struct Pages<'a> {
     control: Option<Control>,
     /// The vibration motor and the backlight, where each opened.
     haptics: Option<Haptics>,
+    motor_attempt: usize,
+    motor_last: u64,
     backlight: Option<Backlight>,
     keeper: Keeper,
     /// Keeps the file of the WLAN networks joined as the settings' is kept.
@@ -1662,6 +1664,8 @@ impl<'a> Pages<'a> {
             touch_known: false,
             control,
             haptics,
+            motor_attempt: 0,
+            motor_last: monotonic_ms(),
             backlight,
             keeper,
             networks,
@@ -1866,6 +1870,23 @@ impl<'a> Pages<'a> {
         }
         self.tick(now)?;
         self.take_readings(now)?;
+        // Deferred probes can register the input node after the UI starts.
+        if self.haptics.is_none() && self.cfg.device.codename == "marble"
+            && !self.metadata_busy() && let Some(cfg) = &self.cfg.haptics
+            && crate::motor_retry(self.motor_attempt, now.saturating_sub(self.motor_last))
+        {
+            self.motor_last = now;
+            self.motor_attempt += 1;
+            if self.motor_attempt == 2 { crate::marble_motor(self.cfg); }
+            match Haptics::open(cfg) {
+                Ok(h) => {
+                    self.haptics = Some(h);
+                    self.app.came(Missing::Vibration);
+                    let _ = skyward_sys::kmsg("Marble haptics input opened on retry");
+                }
+                Err(e) => { let _ = skyward_sys::kmsg(&format!("motor probe {}: {e:#}", self.motor_attempt)); }
+            }
+        }
         // In fastboot the page follows fastbootd and the cable each second.
         if self.fastboot && self.port_at.elapsed().as_secs() >= 1 {
             let (running, link) = fastboot_status()?;
@@ -1945,6 +1966,8 @@ impl<'a> Pages<'a> {
         {
             let _ = skyward_sys::kmsg(&format!("haptics click failed: {e:#}"));
             self.haptics = None;
+            self.motor_last = monotonic_ms();
+            self.app.started_without(Missing::Vibration);
         }
         Ok(())
     }
@@ -1956,6 +1979,8 @@ impl<'a> Pages<'a> {
         {
             let _ = skyward_sys::kmsg(&format!("haptics ticks failed: {e:#}"));
             self.haptics = None;
+            self.motor_last = monotonic_ms();
+            self.app.started_without(Missing::Vibration);
         }
         Ok(())
     }
@@ -2456,6 +2481,7 @@ impl Pages<'_> {
     /// fastbootd owns metadata until USB has returned to recovery. Never
     /// start a second merge worker or offer one without mapped snapshots.
     fn refresh_merge(&mut self, follow: bool) -> Result<()> {
+        self.app.state.can_retire = false;
         if self.fastboot || self.merger.is_some() {
             return Ok(());
         }
@@ -2466,6 +2492,12 @@ impl Pages<'_> {
         };
         let (standing, source) = display_update(slot);
         self.app.state.update_source = source;
+        if !follow && standing == Standing::Writing {
+            match self.empty_update(false) {
+                Ok(()) => self.app.state.can_retire = true,
+                Err(e) => { let _ = skyward_sys::kmsg(&format!("OTA record protected: {e:#}")); }
+            }
+        }
         if follow && matches!(standing, Standing::Merging(_)) {
             skyward_sys::kmsg("the update's merge goes on")?;
             self.merger = Some(merge::Merger::start(slot, false)?);
@@ -2603,15 +2635,34 @@ impl Pages<'_> {
     /// may, nor while an install, a merge, erasing, a backup or work on
     /// whole partitions is under way. So do the WLAN networks joined, into
     /// theirs.
-    fn keep_settings(&mut self, now: u64) -> Result<()> {
-        let metadata_busy = self.fastboot
+    fn metadata_busy(&self) -> bool {
+        self.fastboot
             || self.installer.is_some()
             || self.merger.is_some()
             || self.eraser.is_some()
             || self.backuper.is_some()
             || self.part_worker.is_some()
-            || self.systems_worker.as_ref().is_some_and(systems::Worker::busy);
-        if metadata_busy {
+            || self.systems_worker.as_ref().is_some_and(systems::Worker::busy)
+    }
+
+    fn empty_update(&self, commit: bool) -> Result<()> {
+        ensure!(self.cfg.device.codename == "marble" && !self.metadata_busy(), "recovery busy or unsupported device");
+        let systems = skyward_systems::install::state()?;
+        ensure!(systems.occupied.is_none() && systems.switching.is_none(), "dual boot in use");
+        let slot = self.info.slot.context("missing boot slot")?;
+        let binder = skyward_binder::driver::Binder::open()?;
+        let hardware = skyward_binder::driver::Binder::hardware()?;
+        let control = skyward_vab::boot::BootControl::open(&binder, &hardware)?;
+        let check = || skyward_vab::snapshots::Snapshots::empty_update(slot, commit, &control);
+        if !commit { return check(); }
+        skyward_vab::metadata_writable(true)?;
+        let result = check();
+        skyward_vab::metadata_writable(false).context("restore read-only metadata")?;
+        result
+    }
+
+    fn keep_settings(&mut self, now: u64) -> Result<()> {
+        if self.metadata_busy() {
             return Ok(());
         }
         if let Some(due) = self.keeper.due(self.app.settings(), now) {
@@ -3043,6 +3094,15 @@ impl Pages<'_> {
                 // An update in the other slot starts with that slot,
                 // which a system's updater may not have set yet.
                 self.app.set_boot_slots(read_slots());
+            }
+            Effect::RetireEmpty => {
+                if let Err(e) = self.empty_update(true) {
+                    self.app.report(&format!("{e:#}"), now);
+                } else {
+                    let _ = skyward_sys::kmsg("empty OTA record archived in /metadata/ota/skyward-initiated-backup/state");
+                }
+                self.refresh_merge(false)?;
+                read_details(self.cfg, &mut self.info, &mut self.unread.details, &mut self.app)?;
             }
             Effect::Merge => {
                 ensure!(self.merger.is_none(), "the update is being merged already");

@@ -567,6 +567,29 @@ fn marble_module_folders(cfg: &DeviceConfig, dirs: Vec<PathBuf>) -> Result<(Vec<
     Ok((first, live))
 }
 
+#[cfg(target_os = "android")]
+fn marble_motor(cfg: &DeviceConfig) {
+    if cfg.haptics.is_some() && !Path::new("/sys/module/qcom_hv_haptics").exists()
+        && let Err(e) = load_modules(cfg, &["qcom-hv-haptics".into()])
+    {
+        let _ = skyward_sys::kmsg(&format!("Marble haptics driver unavailable: {e:#}"));
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn motor_retry(attempt: usize, elapsed_ms: u64) -> bool {
+    [1000, 2000, 4000, 8000, 16000].get(attempt).is_some_and(|delay| elapsed_ms >= *delay)
+}
+
+#[test]
+fn motor_probe_is_bounded() {
+    for (i, delay) in [1000, 2000, 4000, 8000, 16000].into_iter().enumerate() {
+        assert!(!motor_retry(i, delay - 1));
+        assert!(motor_retry(i, delay));
+    }
+    assert!(!motor_retry(5, u64::MAX));
+}
+
 /// Load `names` from the module sources the configuration lists.
 fn load_modules(cfg: &DeviceConfig, names: &[String]) -> Result<Vec<PathBuf>> {
     load_configured_modules(cfg, &module_folders(cfg)?, names)
@@ -722,16 +745,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
         if let Err(e)=load_modules(cfg,&["qti_battery_charger_main".into()]) {
             let _=skyward_sys::kmsg(&format!("battery module: {e:#}"));
         }
-        if cfg.haptics.is_some() {
-            match load_modules(cfg, &["qcom-hv-haptics".into()]) {
-                Ok(paths) => {
-                    for path in paths {
-                        skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
-                    }
-                }
-                Err(e) => skyward_sys::kmsg(&format!("Marble haptics driver unavailable: {e:#}"))?,
-            }
-        }
+        marble_motor(cfg);
         let result = start_marble_usb();
         skyward_sys::kmsg(&format!("Marble USB after controller load: {result:#?}"))?;
     }
@@ -1220,6 +1234,7 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
                 if let Some(firmware)=&cfg.firmware {let _=mount_firmware(&firmware.partition);}
                 let _=std::fs::write(FIRMWARE_FALLBACK,"1");
                 if let Err(e)=load_modules(cfg,&cfg.modules.load) {let _=skyward_sys::kmsg(&format!("driver fallback: {e:#}"));}
+                marble_motor(cfg);
                 let _=skyward_sys::ueventd::apply();
                 let _=start_marble_usb();
             }

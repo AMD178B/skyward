@@ -150,6 +150,7 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::Install => (confirm::INSTALL, false),
         Confirm::InstallWipe => (confirm::INSTALL_AND_WIPE, true),
         Confirm::RunScript => (confirm::INSTALL, true),
+        Confirm::RetireEmpty => (confirm::RETIRE_EMPTY, true),
         Confirm::Merge => (confirm::MERGE, true),
         Confirm::Relabel => (confirm::FIX, true),
         Confirm::SwitchSystem => (confirm::SWITCH_AND_REBOOT, false),
@@ -2673,7 +2674,12 @@ pub fn update(cx: &Ctx) -> Frame {
     if let Some(path) = slots {
         y = widgets::info_card(&mut c, t, f, y, &[(l.pick(texts::update::standing::SLOTS), path)]);
     }
-    if s.update == Standing::Waiting {
+    if s.update == Standing::Writing && s.can_retire {
+        let (label, danger) = confirm_label(Confirm::RetireEmpty, cx.state);
+        let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
+        out.push(Hit { rect: track, action: Action::Confirm(Confirm::RetireEmpty) });
+        y = track.y + track.h + t.m.dp(28.0);
+    } else if s.update == Standing::Waiting {
         let (label, danger) = confirm_label(Confirm::Merge, cx.state);
         let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
         out.push(Hit { rect: track, action: Action::Confirm(Confirm::Merge) });

@@ -564,6 +564,7 @@ failed = "Không lưu được ảnh chụp màn hình: {why}"
 not_kept = "Không đưa được ảnh chụp màn hình đã giữ vào thư viện: {why}"
 
 [confirm]
+retire_empty = "Hủy bản cập nhật trống"
 install = "Trượt để cài"
 repair = "Trượt để sửa"
 change = "Trượt để đổi"

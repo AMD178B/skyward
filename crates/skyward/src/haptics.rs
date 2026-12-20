@@ -150,14 +150,16 @@ pub fn probe(cfg: &skyward_config::Haptics, position: f32, ticks: bool) -> Resul
 fn motor(constant_pulse: bool) -> Result<(PathBuf, File)> {
     for (path, dev) in evdev::raw_stream::enumerate() {
         let suitable = if constant_pulse {
-            dev.name() == Some("qcom-hv-haptics") &&
+            matches!(dev.name(), Some("qcom-hv-haptics" | "qcom_hv_haptics")) &&
                 dev.supported_ff().is_some_and(|ff| ff.contains(evdev::FFEffectCode::FF_CONSTANT))
         } else {
             takes_periodic(&dev)
         };
         if suitable {
-            let file = OpenOptions::new().read(true).write(true).open(&path).with_context(|| format!("open {}", path.display()))?;
-            return Ok((path, file));
+            match OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(file) => return Ok((path, file)),
+                Err(e) => { let _ = skyward_sys::kmsg(&format!("open motor {}: {e}", path.display())); }
+            }
         }
     }
     Err(anyhow!("no input device takes force-feedback effects"))

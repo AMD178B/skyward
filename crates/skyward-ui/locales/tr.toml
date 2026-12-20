@@ -564,6 +564,7 @@ failed = "Ekran görüntüsü kaydedilemedi: {why}"
 not_kept = "Saklanan ekran görüntüleri galeriye eklenemedi: {why}"
 
 [confirm]
+retire_empty = "Boş güncellemeyi iptal et"
 install = "Yüklemek için kaydırın"
 repair = "Onarmak için kaydırın"
 change = "Değiştirmek için kaydırın"

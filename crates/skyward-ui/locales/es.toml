@@ -569,6 +569,7 @@ failed = "No se pudo guardar la captura de pantalla: {why}"
 not_kept = "Las capturas de pantalla retenidas no pudieron pasar a la galería: {why}"
 
 [confirm]
+retire_empty = "Cancelar actualización vacía"
 install = "Desliza para instalar"
 repair = "Desliza para reparar"
 change = "Desliza para cambiar"

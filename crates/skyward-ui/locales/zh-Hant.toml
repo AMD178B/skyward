@@ -153,7 +153,7 @@ older_android = "這份備份的 data 分割區來自 Android {was}，本機目�
 [update.standing]
 records_unread = "無法讀取 /metadata 中的更新記錄"
 not_written = "更新尚未寫入完成"
-goes_on_in_system = "啟動系統後將繼續安裝"
+goes_on_in_system = "請先在系統內檢查更新進度"
 installed = "更新已安裝"
 starts_and_merges = "重新啟動後將從槽位 {slot} 啟動新系統，啟動後自動合併"
 reboot_from_system = "需在系統的「系統更新」中重新啟動，才會從槽位 {slot} 啟動新系統"
@@ -559,6 +559,7 @@ failed = "截圖儲存失敗：{why}"
 not_kept = "暫存的截圖未能存入相簿：{why}"
 
 [confirm]
+retire_empty = "滑動以取消空更新並備份記錄"
 install = "滑動以安裝"
 repair = "滑動以修復"
 change = "滑動以更換"

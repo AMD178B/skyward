@@ -574,6 +574,7 @@ failed = "Nie udało się zapisać zrzutu ekranu: {why}"
 not_kept = "Zachowane zrzuty ekranu nie trafiły do galerii: {why}"
 
 [confirm]
+retire_empty = "Anuluj pustą aktualizację"
 install = "Przesuń, aby zainstalować"
 repair = "Przesuń, aby naprawić"
 change = "Przesuń, aby zmienić"

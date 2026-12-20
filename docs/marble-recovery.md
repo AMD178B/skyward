@@ -95,3 +95,9 @@ printf 'Unsigned intermediate image at %s\n' "$stage/raw.img"
 - **驱动**先检查两代内核实际加载来源及启动日志，再测触控、显示、背光、振动、充电、USB、WPA2/WPA3 及隐藏网络。门户认证目前仅能检测，尚缺网页登录。
 - **安装和恢复**需要单独验证刷包暂存、MTP、动态分区和 OTA 后重刷。内置 `7za` 和 `depmod` 仅覆盖恢复环境所需的命令子集。双系统启动异常会尝试返回 Recovery，仍需实现自动回到主系统。
 - **更新**仍使用[上游发布查询](../crates/skyward-net/src/github.rs)。此 Fork 尚未提供独立的镜像更新源。上游通用机型安装步骤不适用于 Marble。
+
+## OTA3 的空更新处理与振动探测
+
+遇到「更新未写入完成」，先在 Android 内检查是否有更新正在进行。只有确定放弃这次更新时，才在「高级 → 系统更新」滑动取消空更新。仅有裸 `Initiated` 标记且未发现快照、COW、引导切换或合并证据时提供此操作。确认后重新检查并将原记录移至 `/metadata/ota/skyward-initiated-backup/state`，保留已有备份。普通安装和 sideload 不会自行取消更新。
+
+检查失败时保持保护。请提供内核日志里的 `OTA record protected`，不要手动清空 OTA 目录。若启动后仍无振动，请同时记录内核版本和 `Marble haptics`、`motor probe`、`haptics click failed` 相关日志。5.10 和 6.6 各自使用匹配的模块依赖，节点延迟注册时最多重试五次。
