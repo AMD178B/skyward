@@ -149,7 +149,8 @@ pub fn check(update: &Update, phone: &Phone) -> Result<(), Refusal> {
         return Err(Refusal::NotAb(kind.to_string()));
     }
     let devices = m.get("pre-device").unwrap_or_default();
-    if !listed(&phone.device, devices) {
+    // Some multi-device ROMs use commas in pre-device. Keep serialno pipe-only.
+    if phone.device.is_empty() || !devices.split(['|', ',']).any(|name| name.trim() == phone.device) {
         return Err(Refusal::OtherDevice(devices.to_string()));
     }
     if let Some(serials) = m.get("serialno")
@@ -233,6 +234,26 @@ METADATA_SIZE=1024
     #[test]
     fn a_full_package_for_this_phone_is_accepted() {
         assert_eq!(check(&update_with(METADATA_TEXT, PROPERTIES_TEXT), &phone()), Ok(()));
+    }
+
+    #[test]
+    fn multi_device_otas_match_whole_codenames_only() {
+        let mut target = phone();
+        target.device = "marble".into();
+        for names in ["marble,marblein", "marblein, marble", "marblein|marble", "other| marble ,marblein"] {
+            let text = METADATA_TEXT.replace("pre-device=ishtar", &format!("pre-device={names}"));
+            assert_eq!(check(&update_with(&text, PROPERTIES_TEXT), &target), Ok(()));
+        }
+        for names in ["marblein", "marblepro,marblein", "other|, ", ""] {
+            let text = METADATA_TEXT.replace("pre-device=ishtar", &format!("pre-device={names}"));
+            assert!(matches!(check(&update_with(&text, PROPERTIES_TEXT), &target), Err(Refusal::OtherDevice(_))));
+        }
+        let text = METADATA_TEXT.replace("pre-device=ishtar", "pre-device=marble,marblein");
+        let serial = format!("{text}serialno=abc,2674dc3e\n");
+        assert_eq!(check(&update_with(&serial, PROPERTIES_TEXT), &target), Err(Refusal::OtherSerial));
+        target.device.clear();
+        let empty = text.replace("marble,marblein", "marble,");
+        assert!(matches!(check(&update_with(&empty, PROPERTIES_TEXT), &target), Err(Refusal::OtherDevice(_))));
     }
 
     #[test]
