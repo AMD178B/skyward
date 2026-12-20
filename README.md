@@ -1,8 +1,34 @@
 ![Skyward Recovery](assets/hero.jpg)
 
-# Skyward
+# Skyward 0.6.1 · Marble
 
 English | [简体中文](README.zh-CN.md)
+
+**Redmi Note 12 Turbo / POCO F5** · Maintained by **AMD178B** · Based on [kirklin/skyward v0.6.1](https://github.com/kirklin/skyward/tree/v0.6.1)
+
+This port selects drivers for the running 5.10 or 6.6 kernel. **Source and tools are available. The dual-kernel build has passed offline checks and still needs device testing.** See the [Marble build guide and validation notes](docs/marble-recovery.md).
+
+## Implemented
+
+| Area | Marble support |
+|---|---|
+| Drivers | Read the active slot’s `vendor_boot`, resolve dependencies from mounted module partitions and use bundled files for missing modules. Kernel signature and ABI checks stay enabled. |
+| Hardware and UI | Goodix touch, backlight, haptics, battery, USB and QCA6490 Wi-Fi paths. About shows REDMI Turbo 2 or POCO F5 by model code, reads memory and storage at runtime and leaves room below the last row. |
+| Data and installation | Multi-user file-based encryption, mount parking during installs, dynamic partitions, A/B slots, fastbootd, MTP, sideload, rescue and optional Recovery reinstallation. |
+| Backup and dual boot | Enumerate available backup targets and protect modem and persist. Include static `system-init` and the partition mapper for devices without a separate `init_boot`. |
+
+## Still to implement
+
+- A web sign-in screen for captive portals. Detection is available.
+- Automatic return to the primary OS after a failed secondary boot. The current fallback attempts to enter Recovery.
+- Fork-specific updates and automated signed images. The updater still checks upstream releases.
+
+## Device testing pending
+
+Verify both kernel families with display, touch, charging, USB, Wi-Fi and Android 14–16 decryption, followed by installation, backup and restore, OTA and dual boot. Do not use images for other devices on Marble.
+
+<details>
+<summary>Upstream overview and instructions for other devices. For Marble, use the build guide above.</summary>
 
 Skyward is a recovery written in Rust, from scratch.
 
@@ -299,6 +325,8 @@ page, it says which texts did not fit their place: `cut short in` for a text tha
 ends in an ellipsis, `set at 80% in` for a label set smaller to fit its key, button
 or slider, `past the edge in` for a text that runs off the screen, and `overlap in`
 for two texts that run into each other.
+
+</details>
 
 ## License
 
