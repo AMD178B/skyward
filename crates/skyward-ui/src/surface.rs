@@ -270,6 +270,15 @@ pub mod kms {
         len: usize,
     }
 
+    impl Drop for Buf {
+        fn drop(&mut self) {
+            if !self.map.is_null() && self.map != libc::MAP_FAILED.cast() && self.len > 0 {
+                unsafe { libc::munmap(self.map.cast(), self.len) };
+                self.map = std::ptr::null_mut();
+            }
+        }
+    }
+
     /// A KMS object's properties by name, with their current values.
     struct Props(HashMap<String, (property::Handle, u64)>);
 
@@ -485,8 +494,8 @@ pub mod kms {
         /// A frame was committed whose flip has not come yet.
         flipping: bool,
         /// The planes showing the buffer, one per layer mixer, with their
-        /// FB_ID properties.
-        planes: Vec<(plane::Handle, property::Handle)>,
+        /// FB_ID and CRTC_ID properties.
+        planes: Vec<(plane::Handle, property::Handle, property::Handle)>,
         /// The CRTC driving the panel, with its ACTIVE and MODE_ID
         /// properties.
         crtc: drm::control::crtc::Handle,
@@ -503,6 +512,7 @@ pub mod kms {
         /// display driver has one, and the switch's values for running and
         /// for resting.
         conn: connector::Handle,
+        conn_crtc_id: property::Handle,
         lp: Option<(property::Handle, u64, u64)>,
         power: Power,
         /// The display came on again in the panel's preferred mode, and the
@@ -566,14 +576,6 @@ pub mod kms {
                 }
             };
 
-            // Qualcomm's display driver blends a mode on one or more layer
-            // mixers, each owning a vertical strip of the screen; the 13
-            // Ultra's dual-pipe topology has two. The pipeline is set up the
-            // way Android's compositor sets it up: one plane per mixer
-            // covering its strip, the mode's DSC variant selected, and frame
-            // starts posted to the hardware. With one plane across both
-            // mixers, no DSC selection and the default trigger, the 13
-            // Ultra's panel tore while scrolling.
             let conn_props = Props::read(&card, conn.handle())?;
             let layout = match conn_props.get("mode_properties") {
                 Ok((_, blob)) => {
@@ -587,9 +589,6 @@ pub mod kms {
                 return Err(anyhow!("{w} pixels do not split into {strips} strips"));
             }
 
-            // Primary planes that can drive the CRTC, those already on it
-            // first so the boot splash's planes are reused; planes on the
-            // CRTC that are not used are switched off.
             let mut candidates: Vec<(plane::Handle, Vec<u32>, Props, bool)> = Vec::new();
             let mut attached = Vec::new();
             for p in card.plane_handles().context("list planes")? {
@@ -646,24 +645,16 @@ pub mod kms {
             let blob = card.create_property_blob(&mode).context("create mode blob")?;
             let first = card.create_property_blob(preferred).context("create mode blob")?;
             req.add_property(conn.handle(), conn_props.handle("CRTC_ID")?, property::Value::CRTC(Some(crtc)));
-            // The mode is DSC-compressed: select its DSC variant, as Android's
-            // compositor does.
             if layout.dsc {
                 let (id, _) = conn_props.get("dsc_mode")?;
                 req.add_property(conn.handle(), id, property::Value::UnsignedRange(enum_value(&card, id, "dsc_enabled")?));
             }
-            // Frame starts are posted to the hardware: the driver's own
-            // default on display hardware of this generation, and Android's
-            // compositor sets the same.
             if let Ok((id, _)) = conn_props.get("frame_trigger_mode") {
                 req.add_property(conn.handle(), id, property::Value::UnsignedRange(enum_value(&card, id, "posted_start")?));
             }
             let (mode_id, active) = (crtc_props.handle("MODE_ID")?, crtc_props.handle("ACTIVE")?);
             req.add_property(crtc, mode_id, first);
             req.add_property(crtc, active, property::Value::Boolean(true));
-            // A panel whose sub-pixel rendering is the display processor's
-            // has it set up with each mode set: this one, the switch to the
-            // fastest refresh, and each time the display comes on again.
             let spr = match conn_props.get("capabilities") {
                 Ok((_, caps)) => {
                     let text = card.get_property_blob(caps).context("read capabilities")?;
@@ -694,8 +685,9 @@ pub mod kms {
             for (i, (plane, _, props, _)) in candidates.iter().enumerate() {
                 let x = strip * i as u32;
                 let fb_prop = props.handle("FB_ID")?;
+                let plane_crtc = props.handle("CRTC_ID")?;
                 req.add_property(*plane, fb_prop, property::Value::Framebuffer(Some(bufs[0].fb)));
-                req.add_property(*plane, props.handle("CRTC_ID")?, property::Value::CRTC(Some(crtc)));
+                req.add_property(*plane, plane_crtc, property::Value::CRTC(Some(crtc)));
                 req.add_property(*plane, props.handle("SRC_X")?, property::Value::UnsignedRange((x as u64) << 16));
                 req.add_property(*plane, props.handle("SRC_Y")?, property::Value::UnsignedRange(0));
                 req.add_property(*plane, props.handle("SRC_W")?, property::Value::UnsignedRange((strip as u64) << 16));
@@ -704,10 +696,8 @@ pub mod kms {
                 req.add_property(*plane, props.handle("CRTC_Y")?, property::Value::SignedRange(0));
                 req.add_property(*plane, props.handle("CRTC_W")?, property::Value::UnsignedRange(strip as u64));
                 req.add_property(*plane, props.handle("CRTC_H")?, property::Value::UnsignedRange(h as u64));
-                planes.push((*plane, fb_prop));
+                planes.push((*plane, fb_prop, plane_crtc));
             }
-            // The panel comes up in its preferred mode, then switches to the
-            // fastest, as `to_fastest` says why.
             commit(&card, req, AtomicCommitFlags::ALLOW_MODESET).context("set the panel mode")?;
             let fastest = (mode.vrefresh() != preferred.vrefresh()).then_some(blob);
 
@@ -723,6 +713,7 @@ pub mod kms {
                 spr.as_ref().map(|(_, _, name)| format!(", sub-pixel rendering through {name}")).unwrap_or_default()
             );
             let spr = spr.map(|(id, setup, _)| (id, setup));
+            let conn_crtc_id = conn_props.handle("CRTC_ID")?;
             let lp = match conn_props.get("LP") {
                 Ok((id, _)) => Some((id, enum_value(&card, id, "ON")?, enum_value(&card, id, "LP2")?)),
                 Err(_) => None,
@@ -741,6 +732,7 @@ pub mod kms {
                 fastest,
                 spr,
                 conn,
+                conn_crtc_id,
                 lp,
                 power: Power::On,
                 slow: false,
@@ -767,12 +759,9 @@ pub mod kms {
 
         /// Let the panel rest, ready to light again at once: in its
         /// low-power mode, as Android rests it while dozing, with the
-        /// display processor stopped. The 13 Ultra's lights from there in
-        /// 13 ms, where coming on from off takes 158, most of it the panel
-        /// waiting 120 ms after leaving sleep as its own commands say.
-        /// Where the display driver has no low-power mode, the display
-        /// turns off. A touch controller that follows the panel, as
-        /// Xiaomi's do, rests with it either way.
+        /// display processor stopped. Never pass legacy non-atomic `DPMS`
+        /// properties in `AtomicModeReq`, which Linux 6.6 DRM atomic rejects
+        /// with `-EINVAL`.
         pub fn rest(&mut self) -> Result<()> {
             if self.power != Power::On {
                 return Ok(());
@@ -796,10 +785,8 @@ pub mod kms {
             self.settle()?;
             let mut req = atomic::AtomicModeReq::new();
             req.add_property(self.crtc, self.active, property::Value::Boolean(false));
-            // Qualcomm's display driver sends no event for a commit that
-            // turns its CRTC off, so this one is made to return once it is
-            // done.
             self.card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req).context("turn the display off")?;
+            self.flipping = false;
             self.power = Power::Off;
             Ok(())
         }
@@ -816,12 +803,6 @@ pub mod kms {
             Ok(())
         }
 
-        /// The panel, up in its preferred mode, switched to its fastest.
-        /// Powered up in the fast mode directly, the display controller runs
-        /// at the fast rate but the panel keeps its own: the 13 Ultra's sends
-        /// its TE at 60 Hz, and every frame waits two TEs. Switching a
-        /// running panel sends it the commands for the new rate, as Android's
-        /// switches do.
         fn to_fastest(&self) -> Result<()> {
             let Some(fastest) = self.fastest else { return Ok(()) };
             let mut req = atomic::AtomicModeReq::new();
@@ -831,13 +812,34 @@ pub mod kms {
             }
             commit(&self.card, req, AtomicCommitFlags::ALLOW_MODESET).context("switch the panel to its fastest refresh")
         }
-    }
 
-    impl Drop for KmsSurface {
-        fn drop(&mut self) {
-            for buf in &self.bufs {
-                unsafe { libc::munmap(buf.map.cast(), buf.len) };
+        fn resting_wake_req(&self, fb: framebuffer::Handle) -> atomic::AtomicModeReq {
+            let mut req = atomic::AtomicModeReq::new();
+            for &(plane, fb_prop, _) in &self.planes {
+                req.add_property(plane, fb_prop, property::Value::Framebuffer(Some(fb)));
             }
+            if let Some((id, run, _)) = self.lp {
+                req.add_property(self.conn, id, property::Value::UnsignedRange(run));
+            }
+            req
+        }
+
+        fn modeset_wake_req(&self, fb: framebuffer::Handle) -> atomic::AtomicModeReq {
+            let mut req = atomic::AtomicModeReq::new();
+            for &(plane, fb_prop, plane_crtc) in &self.planes {
+                req.add_property(plane, fb_prop, property::Value::Framebuffer(Some(fb)));
+                req.add_property(plane, plane_crtc, property::Value::CRTC(Some(self.crtc)));
+            }
+            req.add_property(self.conn, self.conn_crtc_id, property::Value::CRTC(Some(self.crtc)));
+            if let Some((id, run, _)) = self.lp {
+                req.add_property(self.conn, id, property::Value::UnsignedRange(run));
+            }
+            req.add_property(self.crtc, self.active, property::Value::Boolean(true));
+            req.add_property(self.crtc, self.mode_id, self.preferred);
+            if let Some((id, setup)) = self.spr {
+                req.add_property(self.crtc, id, setup);
+            }
+            req
         }
     }
 
@@ -846,21 +848,13 @@ pub mod kms {
             (self.w, self.h)
         }
 
-        /// A command-mode panel is sent a frame from one of its TE signals
-        /// through most of the time to the next (6.8 of 8.3 ms on the 13
-        /// Ultra at 120 Hz), and the frame's flip comes as the sending
-        /// starts. A frame is committed the moment the flip of the one
-        /// before comes, to be sent from the next TE, and drawn while that
-        /// one is sent: into the buffer of the frame before both, which the
-        /// panel finished reading before the frame now being sent started.
-        /// A display turned off comes on again with the frame, in the
-        /// panel's preferred mode, as it first came up.
         fn present(&mut self, canvas: &Canvas) -> Result<()> {
             if (canvas.w, canvas.h) != (self.w, self.h) {
                 return Err(anyhow!("canvas {}x{} does not match the display {}x{}", canvas.w, canvas.h, self.w, self.h));
             }
             let order = self.order;
             let buf = &self.bufs[self.back];
+            let fb = buf.fb;
             let pitch = buffer::Buffer::pitch(&buf.db) as usize;
             let row = self.w as usize * 4;
             let dst = unsafe { std::slice::from_raw_parts_mut(buf.map, buf.len) };
@@ -876,41 +870,48 @@ pub mod kms {
                     }
                 }
             }
-            let mut req = atomic::AtomicModeReq::new();
-            for &(plane, fb_prop) in &self.planes {
-                req.add_property(plane, fb_prop, property::Value::Framebuffer(Some(buf.fb)));
-            }
-            let mut flags = AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT;
-            if self.power != Power::On {
-                // The panel runs again, and coming on from off it would
-                // otherwise rest again as it last did.
-                if let Some((id, run, _)) = self.lp {
-                    req.add_property(self.conn, id, property::Value::UnsignedRange(run));
-                }
-            }
-            if self.power == Power::Off {
-                req.add_property(self.crtc, self.active, property::Value::Boolean(true));
-                req.add_property(self.crtc, self.mode_id, self.preferred);
-                if let Some((id, setup)) = self.spr {
-                    req.add_property(self.crtc, id, setup);
-                }
-                flags |= AtomicCommitFlags::ALLOW_MODESET;
-            }
             self.settle()?;
-            self.card.atomic_commit(flags, req).context(if self.power == Power::On { "flip" } else { "turn the display on" })?;
-            if self.power == Power::Off {
-                self.slow = self.fastest.is_some();
+            match self.power {
+                Power::On => {
+                    let mut req = atomic::AtomicModeReq::new();
+                    for &(plane, fb_prop, _) in &self.planes {
+                        req.add_property(plane, fb_prop, property::Value::Framebuffer(Some(fb)));
+                    }
+                    let flags = AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT;
+                    self.card.atomic_commit(flags, req).context("flip")?;
+                    self.flipping = true;
+                }
+                Power::Resting => {
+                    let req = self.resting_wake_req(fb);
+                    if self.card.atomic_commit(AtomicCommitFlags::empty(), req).is_err() {
+                        let allow = self.resting_wake_req(fb);
+                        if self.card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, allow).is_err() {
+                            let fallback = self.modeset_wake_req(fb);
+                            self.card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, fallback).context("wake the resting panel via modeset")?;
+                            self.slow = self.fastest.is_some();
+                        }
+                    }
+                    self.power = Power::On;
+                    self.flipping = false;
+                }
+                Power::Off => {
+                    let req = self.modeset_wake_req(fb);
+                    // Qualcomm sde_kms requires modeset wake (ACTIVE false -> true) to be
+                    // committed synchronously without NONBLOCK | PAGE_FLIP_EVENT.
+                    self.card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req).context("turn the display on")?;
+                    self.slow = self.fastest.is_some();
+                    self.power = Power::On;
+                    self.flipping = false;
+                }
             }
-            self.power = Power::On;
-            self.flipping = true;
             self.back = (self.back + 1) % self.bufs.len();
             Ok(())
         }
 
         fn settle(&mut self) -> Result<()> {
             if self.flipping {
-                flipped(&self.card).context("flip")?;
                 self.flipping = false;
+                flipped(&self.card).context("flip")?;
             }
             Ok(())
         }

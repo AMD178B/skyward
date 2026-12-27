@@ -8,8 +8,23 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use skyward_files::Ownership;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+/// Ensure `name` is a single normal filename inside the backup folder (no
+/// absolute path, `..`, subdirectories, or NUL bytes).
+pub(crate) fn validate_filename(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty() && !name.contains('/') && !name.contains('\0'),
+        "unsafe backup filename {name:?}"
+    );
+    let mut comps = Path::new(name).components();
+    ensure!(
+        matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none(),
+        "unsafe backup filename {name:?}"
+    );
+    Ok(())
+}
 
 /// The most one file holds: FAT, which USB drives often hold, takes no file
 /// of 4 GiB or more.
@@ -35,7 +50,7 @@ struct Files {
     name: String,
     ownership: Ownership,
     limit: u64,
-    open: Option<File>,
+    open: Option<BufWriter<File>>,
     in_open: u64,
     names: Vec<String>,
     written: u64,
@@ -44,13 +59,14 @@ struct Files {
 impl Files {
     /// Write the file open to the storage, and make the next one.
     fn next(&mut self) -> io::Result<()> {
-        if let Some(full) = self.open.take() {
-            full.sync_all()?;
+        if let Some(mut full) = self.open.take() {
+            full.flush()?;
+            full.into_inner().map_err(|e| e.into_error())?.sync_data()?;
         }
         let name = format!("{}.{:03}", self.name, self.names.len());
         let file = skyward_files::make_file(&self.folder.join(&name), self.ownership).map_err(io::Error::other)?;
         self.names.push(name);
-        self.open = Some(file);
+        self.open = Some(BufWriter::with_capacity(skyward_files::CHUNK, file));
         self.in_open = 0;
         Ok(())
     }
@@ -60,8 +76,9 @@ impl Files {
         if self.open.is_none() {
             self.next()?;
         }
-        if let Some(last) = self.open.take() {
-            last.sync_all()?;
+        if let Some(mut last) = self.open.take() {
+            last.flush()?;
+            last.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         }
         Ok((self.names, self.written))
     }
@@ -164,9 +181,10 @@ impl Read for Joined {
                 }
             }
             let Some(name) = self.names.get(self.next) else { return Ok(0) };
+            validate_filename(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             let path = self.folder.join(name);
             let file = File::open(&path).map_err(|e| io::Error::new(e.kind(), format!("open {}: {e}", path.display())))?;
-            self.open = Some(BufReader::with_capacity(1 << 20, file));
+            self.open = Some(BufReader::with_capacity(skyward_files::CHUNK, file));
             self.next += 1;
         }
     }
@@ -213,7 +231,7 @@ impl Read for Reader {
 /// it holds the part. Tells how many bytes are read so far.
 pub fn digest(mut from: impl Read, len: u64, progress: &mut dyn FnMut(u64)) -> io::Result<String> {
     let mut digest = Sha256::new();
-    let mut buf = vec![0u8; 4 << 20];
+    let mut buf = skyward_files::AlignedBuf::new(skyward_files::CHUNK);
     let mut done = 0u64;
     while done < len {
         let want = (len - done).min(buf.len() as u64) as usize;
@@ -314,6 +332,18 @@ mod tests {
         let mut r = Reader::open(&at, &stored);
         assert_eq!(io::copy(&mut r, &mut io::sink()).unwrap(), 0);
         r.check(&stored).unwrap();
+        fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn reader_rejects_path_traversal_in_stored_files() {
+        let at = scratch("traversal");
+        for bad in ["../secret", "/etc/passwd", "a/b"] {
+            let stored = Stored { files: vec![bad.into()], size: 1, stored: 1, compressed: false, sha256: "00".repeat(32) };
+            let mut r = Reader::open(&at, &stored);
+            let mut out = Vec::new();
+            assert!(r.read_to_end(&mut out).is_err(), "{bad:?} must be refused");
+        }
         fs::remove_dir_all(&at).unwrap();
     }
 }

@@ -5,7 +5,10 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 
 /// Where GitHub answers which release of Skyward is the newest.
-pub const LATEST: &str = "https://api.github.com/repos/kirklin/skyward/releases/latest";
+pub const LATEST: &str = "https://api.github.com/repos/AMD178B/skyward/releases/latest";
+pub fn latest_url(codename: &str) -> &'static str {
+    if codename == "marble" { LATEST } else { "https://api.github.com/repos/kirklin/skyward/releases/latest" }
+}
 
 /// The version of GitHub's API the answer is read as.
 const API_VERSION: &str = "2022-11-28";
@@ -75,28 +78,48 @@ struct Message {
 pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
     let release: Release = serde_json::from_str(answer).context("read GitHub's answer")?;
     let tag = release.tag_name;
-    let version = tag.strip_prefix('v').with_context(|| format!("the newest release is tagged {tag}, which is not v and a version"))?;
+    let fork = tag.starts_with("marble-v");
+    let (version, revision) = if fork {
+        ensure!(codename == "marble", "wrong device for {tag}");
+        let (base, rev) = tag[8..].split_once("-ota").context("invalid marble OTA tag")?;
+        ensure!(!rev.is_empty() && rev.bytes().all(|c| c.is_ascii_digit()), "invalid OTA revision");
+        (base, rev.parse::<u32>()?)
+    } else {
+        (tag.strip_prefix('v').context("invalid version tag")?, 0)
+    };
     let newest = semver::Version::parse(version).with_context(|| format!("the newest release is tagged {tag}"))?;
     let this = semver::Version::parse(running).with_context(|| format!("this build's version is {running}"))?;
+    const MARBLE_REVISION: u32 = 4;
+    let newer = newest > this || (fork && newest == this && revision > MARBLE_REVISION);
     // Each zip is named skyward-, the tag, the phone's codename, and the
     // stock build the image is made on.
     let start = format!("skyward-{tag}-{codename}-");
     let build = match release.assets.into_iter().find(|a| a.name.starts_with(&start) && a.name.ends_with(".zip")) {
         None => None,
         Some(a) => {
+            ensure!(
+                !a.name.is_empty() && a.name != "." && a.name != ".." && !a.name.contains('/') && !a.name.contains('\0'),
+                "GitHub names the package {}",
+                a.name
+            );
+            if fork {
+                ensure!(a.browser_download_url == format!("https://github.com/AMD178B/skyward/releases/download/{tag}/{}", a.name)
+                    && a.url.strip_prefix("https://api.github.com/repos/AMD178B/skyward/releases/assets/")
+                        .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())), "unexpected release origin");
+            }
             let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).with_context(|| format!("GitHub gives no SHA-256 of {}", a.name))?;
             ensure!(sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()), "GitHub gives {} the SHA-256 {sha256}", a.name);
             Some(Build { sha256: sha256.to_lowercase(), name: a.name, url: a.url, link: a.browser_download_url, size: a.size })
         }
     };
-    Ok(Newest { version: version.to_string(), newer: newest > this, build })
+    Ok(Newest { version: if fork { format!("{version}-ota{revision}") } else { version.to_string() }, newer, build })
 }
 
 /// Ask GitHub for Skyward's newest release, and its zip for the phone
 /// `codename` names, as the build of version `running`.
 pub fn ask(agent: &ureq::Agent, codename: &str, running: &str) -> Result<Newest> {
     let mut response = agent
-        .get(LATEST)
+        .get(latest_url(codename))
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", API_VERSION)
         .header("User-Agent", format!("Skyward/{running}"))
@@ -237,5 +260,31 @@ mod tests {
         let untagged = ANSWERED_013.replace("\"tag_name\":\"v0.1.3\"", "\"tag_name\":\"nightly\"");
         assert!(newest(&untagged, "ishtar", "0.1.2").is_err());
         assert!(newest("{}", "ishtar", "0.1.2").is_err());
+        let slash = ANSWERED_013.replace(
+            "skyward-v0.1.3-ishtar-OS3.0.308.0.WMACNXM.zip",
+            "skyward-v0.1.3-ishtar-../evil.zip",
+        );
+        assert!(newest(&slash, "ishtar", "0.1.2").is_err(), "asset name with path separator is refused");
     }
+}
+
+#[test]
+fn marble_revision_order() {
+    let answer = |n| format!(r#"{{"tag_name":"marble-v0.6.1-ota{n}","assets":[]}}"#);
+    for n in [3, 4, 5, 10] {
+        assert_eq!(newest(&answer(n), "marble", "0.6.1").unwrap().newer, n > 4);
+    }
+    assert!(newest(&answer(5), "other", "0.6.1").is_err());
+}
+
+#[test]
+fn marble_release_assets_are_scoped() {
+    let text = r#"{"tag_name":"marble-v0.6.1-ota5","assets":[{"name":"skyward-marble-v0.6.1-ota5-marble-universal.zip","size":1024,"digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","url":"https://api.github.com/repos/AMD178B/skyward/releases/assets/123","browser_download_url":"https://github.com/AMD178B/skyward/releases/download/marble-v0.6.1-ota5/skyward-marble-v0.6.1-ota5-marble-universal.zip"}]}"#;
+    let check = |body: &str| newest(body, "marble", "0.6.1");
+    assert!(check(text).unwrap().build.is_some());
+    assert!(check(&text.replace("AMD178B", "other")).is_err());
+    assert!(check(&text.replace("sha256:", "bad:")).is_err());
+    assert!(check(&text.replace("ota5-marble-", "ota5-marblein-")).unwrap().build.is_none());
+    assert_eq!(latest_url("marble"), LATEST);
+    assert!(latest_url("ishtar").contains("/kirklin/"));
 }

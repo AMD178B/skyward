@@ -32,6 +32,8 @@ enum Cmd {
     MarbleRefresh {
         base: PathBuf, binary: PathBuf, system_init: PathBuf, tools: PathBuf,
         config: PathBuf, profiles: PathBuf, out: PathBuf,
+        #[arg(long)]
+        ntfs3g: Option<PathBuf>,
     },
     /// Join a kernel and another image's ramdisk into one boot image.
     Boot {
@@ -128,7 +130,7 @@ fn main() -> Result<()> {
             std::io::stdout().write_all(&e.data)?;
             Ok(())
         }
-        Cmd::MarbleRefresh { base, binary, system_init, tools, config, profiles, out } => {
+        Cmd::MarbleRefresh { base, binary, system_init, tools, config, profiles, out, ntfs3g } => {
             let original = std::fs::read(&base)?;
             ensure!(format!("{:x}", Sha256::digest(&original)) ==
                     "da43d6881d586c4e8898844ae68d4a8a3a481c07204623c724ac79bbd3e89634", "unexpected Marble base");
@@ -146,6 +148,11 @@ fn main() -> Result<()> {
             rd.replace(paths::CONFIG, std::fs::read(config)?)?;
             rd.add("skyward/marble-510.toml", 0o644, std::fs::read(stock_cfg)?)?;
             rd.link("skyward/map", "system-init")?;
+            if let Some(ntfs) = ntfs3g {
+                let bytes = std::fs::read(ntfs)?;
+                ensure!(bytes.starts_with(b"\x7fELF\x02\x01") && bytes.get(18..20) == Some(&[183, 0]), "expected ARM64 ntfs-3g");
+                rd.add("system/bin/ntfs-3g", 0o755, bytes)?;
+            }
             rd.add("system/bin/skyward-tools", 0o755, std::fs::read(tools)?)?;
             for command in paths::COMMANDS {
                 rd.link(command, "skyward-tools")?;

@@ -24,6 +24,10 @@ pub mod ramdisk {
     /// which Skyward puts in that system's init_boot image: linked
     /// statically, since it runs before any system's libraries are there.
     pub const SYSTEM_INIT: &str = "skyward/system-init";
+    /// Built-in Linux 6.6 KernelSU LKM kernel module bundled inside the recovery ramdisk.
+    pub const KSU_LKM: &str = "skyward/lkm/kernelsu.ko";
+    /// Built-in Linux 6.6 KernelSU PID-1 loader (`ksuinit`) bundled inside the recovery ramdisk.
+    pub const KSU_INIT: &str = "skyward/lkm/ksuinit";
     /// The commands install scripts written for other recoveries run that
     /// Skyward answers itself: 7za, avbctl, resetprop and zstd, which a
     /// stock recovery does not carry, and unzip, whose stock version holds
@@ -554,7 +558,40 @@ pub fn codename(text: &str) -> Result<String> {
     Ok(named.device.codename)
 }
 
+/// Known top-level keys accepted by [`DeviceConfig`].
+const KNOWN_TOP_LEVEL_KEYS: [&str; 16] = [
+    "device",
+    "display",
+    "modules",
+    "touch",
+    "partitions",
+    "firmware",
+    "service",
+    "haptics",
+    "logd",
+    "libraries",
+    "owners",
+    "wipe",
+    "backup",
+    "wlan",
+    "update",
+    "stock",
+];
+
 impl DeviceConfig {
+    /// Top-level keys in `text` that [`DeviceConfig`] does not recognize,
+    /// such as a plural `[[services]]` typo for `[[service]]`.
+    pub fn unknown_top_level_keys(text: &str) -> Result<Vec<String>> {
+        let table: toml::Table = toml::from_str(text).context("parse device config")?;
+        let mut unknown: Vec<String> = table
+            .keys()
+            .filter(|k| !KNOWN_TOP_LEVEL_KEYS.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        unknown.sort();
+        Ok(unknown)
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let p = path.as_ref();
         let text = std::fs::read_to_string(p)
@@ -640,10 +677,6 @@ impl DeviceConfig {
             }
         }
         if let Some(stock) = &cfg.stock {
-            // The package is optional: a build whose package address is not
-            // known still names the recovery partition it was made on, and
-            // only the two subcommands that download say the address is
-            // missing.
             if let Some(package) = &stock.package {
                 let name = package.rsplit('/').next().unwrap_or_default();
                 ensure!(
@@ -704,6 +737,14 @@ mod tests {
         assert!(cfg.modules.load.is_empty());
         assert_eq!((cfg.firmware, cfg.wlan, cfg.update), (None, None, None), "a phone may have none of them");
         assert_eq!(cfg.logd, None, "a recovery's own logd usually has all it needs");
+    }
+
+    #[test]
+    fn marble_keeps_wlan_and_online_update_and_targets_6_6() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/marble.toml")).unwrap();
+        assert_eq!(cfg.device.codename, "marble");
+        assert_eq!(cfg.modules.kernel_series.as_deref(), Some("6.6"));
+        assert!(cfg.wlan.is_some() && cfg.update.is_some());
     }
 
     #[test]
@@ -791,7 +832,7 @@ mod tests {
         assert_eq!(ok.owners, [Owners { user: "system".into(), group: "system".into(), mode: 0o664, paths: vec!["/dev/xiaomi-touch".into()] }]);
         assert!(with("user = \"system\"\ngroup = \"system\"\nmode = 0o664\npaths = []").is_err(), "no file");
         assert!(with("user = \"sys tem\"\ngroup = \"system\"\nmode = 0o664\npaths = [\"/dev/a\"]").is_err());
-        assert!(with("user = \"system\"\ngroup = \"system\"\nmode = 0o17777\npaths = [\"/dev/a\"]").is_err(), "not a file's mode");
+        assert!(with("user = \"system\"\ngroup = \"system\"\nmode = 0o16644\npaths = [\"/dev/a\"]").is_err(), "not a file's mode");
         for bad in ["dev/a", "/", "/sys/../dev/a"] {
             assert!(with(&format!("user = \"system\"\ngroup = \"system\"\nmode = 0o664\npaths = [\"{bad}\"]")).is_err(), "{bad} is refused");
         }
@@ -1080,5 +1121,42 @@ mod tests {
         assert!(!report.uses(Path::new("/vendor")));
         let nezha = DeviceConfig::parse(include_str!("../../../devices/nezha.toml")).unwrap();
         assert!(nezha.services[0].uses(Path::new("/vendor")), "its shell and its libraries are the vendor partition's");
+    }
+
+    #[test]
+    fn unknown_top_level_keys_flags_plural_services_typo() {
+        let with_typo = "[device]\ncodename = \"x\"\n[[services]]\npath = \"/vendor/bin/a\"\n";
+        let parsed = DeviceConfig::parse(with_typo).unwrap();
+        assert!(parsed.services.is_empty(), "plural [[services]] is ignored by serde");
+        assert_eq!(DeviceConfig::unknown_top_level_keys(with_typo).unwrap(), vec!["services"]);
+
+        let valid = "[device]\ncodename = \"x\"\n[[service]]\npath = \"/vendor/bin/a\"\n";
+        assert_eq!(DeviceConfig::parse(valid).unwrap().services.len(), 1);
+        assert!(DeviceConfig::unknown_top_level_keys(valid).unwrap().is_empty());
+
+        for known_cfg in [include_str!("../../../devices/nezha.toml"), include_str!("../../../devices/ishtar.toml")] {
+            assert!(DeviceConfig::unknown_top_level_keys(known_cfg).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn all_device_configs_and_marble_510_profile_have_no_unknown_top_level_keys() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(root.join("devices"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "toml"))
+            .collect();
+        paths.sort();
+        assert!(!paths.is_empty(), "devices/ must contain device configs");
+        paths.push(root.join("profiles/marble-510.toml"));
+
+        for path in paths {
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            DeviceConfig::parse(&text).unwrap_or_else(|e| panic!("parse {}: {e:#}", path.display()));
+            let unknown = DeviceConfig::unknown_top_level_keys(&text)
+                .unwrap_or_else(|e| panic!("inspect {}: {e:#}", path.display()));
+            assert!(unknown.is_empty(), "{} has unknown top-level keys: {unknown:?}", path.display());
+        }
     }
 }

@@ -223,7 +223,11 @@ impl App {
         let s = &mut self.state;
         (s.install, s.source, s.package_name) = (install, source, name);
         s.script_output.clear();
+        s.auto_ksu_note = None;
+        s.auto_ksu_failed = false;
         s.reflash = None;
+        self.install_follow_output = true;
+        self.install_scroll_pending = false;
     }
 
     /// What the system asked of the recovery before it started.
@@ -284,6 +288,8 @@ impl App {
             Event::Running => {
                 *install = Install::Scripting { stage: None, running: true };
                 self.state.script_output.clear();
+                self.install_follow_output = true;
+                self.install_scroll_pending = true;
             }
             Event::Print(line) => {
                 if self.display_on {
@@ -291,11 +297,30 @@ impl App {
                 } else {
                     self.wake(now);
                 }
+                let evicted_h = if self.state.script_output.len() == SCRIPT_LINES
+                    && self.screen() == Screen::Installing
+                    && !self.install_follow_output
+                {
+                    self.frame
+                        .as_ref()
+                        .and_then(|fr| fr.rows.as_ref())
+                        .filter(|r| r.edges.len() >= 2)
+                        .map(|r| r.edges[1] - r.edges[0])
+                } else {
+                    None
+                };
                 let shown = &mut self.state.script_output;
                 if shown.len() == SCRIPT_LINES {
                     shown.remove(0);
                 }
                 shown.push(line);
+                if let Some(h) = evicted_h {
+                    let top = self.top_mut();
+                    top.1 = (top.1 - h).max(0.0);
+                }
+                if self.screen() == Screen::Installing && self.install_follow_output {
+                    self.install_scroll_pending = true;
+                }
             }
             Event::Progress(stage) => match install {
                 Install::Checking { stage: shown, .. }
@@ -320,6 +345,12 @@ impl App {
                     _ => None,
                 };
                 *install = Install::Finished { outcome, damage };
+                if self.screen() == Screen::Installing
+                    && self.install_follow_output
+                    && !self.state.script_output.is_empty()
+                {
+                    self.install_scroll_pending = true;
+                }
             }
         }
         if self.screen() == Screen::Installing {
@@ -842,5 +873,202 @@ mod tests {
         app.frame(&f, &i);
         assert_eq!(app.key(Key::Back, 12000), vec![Effect::Cancel], "leaving ends rescue");
         assert_eq!(app.state.install, Install::Ending);
+    }
+
+    #[test]
+    fn zip_script_output_auto_scrolls_pauses_on_manual_drag_and_offers_bottom_completion_dock() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::Install, &f, &i);
+        app.state.data = Data::Open;
+        app.set_place(
+            Place::Storage,
+            String::new(),
+            Ok(vec![FileRow {
+                name: "rom.zip".into(),
+                kind: FileKind::File,
+                size: 4096,
+                modified: 0,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+            }]),
+            0,
+        );
+        tap(&mut app, &f, &i, Action::Open(Screen::Choose(Place::Storage)));
+        tap(&mut app, &f, &i, Action::ChooseEntry(0));
+        assert_eq!(app.screen(), Screen::Installing);
+        app.install(Event::Script, 100);
+        app.install(Event::Running, 200);
+        app.frame(&f, &i);
+        assert_eq!(app.top().1, 0.0);
+
+        for k in 0..80 {
+            app.install(Event::Print(format!("- extracting partition line {k}")), 300 + k);
+            app.frame(&f, &i);
+        }
+        assert!(app.max_scroll() > 500.0, "long script output exceeds one screen");
+        assert!((app.top().1 - app.max_scroll()).abs() < 1.0, "auto-scrolled to bottom as lines arrived");
+
+        // User drags upward away from bottom -> auto-scroll pauses.
+        app.drag_by(-600.0);
+        assert!(!app.install_follow_output, "manual upward scroll pauses auto-follow");
+        let pinned_scroll = app.top().1;
+        app.install(Event::Print("- line while user inspects log".into()), 500);
+        app.frame(&f, &i);
+        assert!((app.top().1 - pinned_scroll).abs() < 1.0, "scroll position stays where user dragged");
+
+        // User scrolls back to the bottom -> auto-scroll resumes.
+        let to_bottom = app.max_scroll() - app.top().1;
+        app.drag_by(to_bottom);
+        assert!(app.install_follow_output, "returning near bottom resumes auto-follow");
+        app.install(Event::Print("- final script line".into()), 600);
+        app.frame(&f, &i);
+        assert!((app.top().1 - app.max_scroll()).abs() < 1.0);
+
+        // Installation finishes -> bottom dock appears with status caption + Back + Reboot,
+        // and final log line stays scrolled above the dock.
+        app.state.auto_ksu_note = Some("已自动修补 boot_a (kernelsu.ko)".into());
+        crate::canvas::watch_texts();
+        app.install(Event::Finished(Outcome::Ran { wipe_cache: false }), 1000);
+        let dock_hits = {
+            let fr = app.frame(&f, &i);
+            let dock = fr.dock.as_ref().expect("finished install pins a bottom completion dock");
+            let dock_top = H as f32 - dock.canvas.h as f32;
+            dock.hits
+                .iter()
+                .map(|h| (h.action, (h.rect.centre().0, h.rect.centre().1 + dock_top)))
+                .collect::<Vec<_>>()
+        };
+        let drawn: String = crate::canvas::take_watched().drawn.iter().map(|d| d.text.as_str()).collect();
+        assert!(drawn.contains("安装包刷入完成"), "bottom dock shows completion status: {drawn}");
+        assert!((app.top().1 - app.max_scroll()).abs() < 1.0, "final output stays visible above bottom dock");
+
+        let (_, reboot_xy) = dock_hits
+            .iter()
+            .copied()
+            .find(|(a, _)| *a == Action::RebootTo(Target::System))
+            .expect("bottom dock offers Reboot to System");
+        let mut fx = app.touch(Touch::Down(0, reboot_xy.0, reboot_xy.1), &f, 2000);
+        fx.extend(app.touch(Touch::Up(0), &f, 2000));
+        assert_eq!(fx, vec![Effect::Reboot(Target::System)]);
+
+        let (_, back_xy) = dock_hits
+            .iter()
+            .copied()
+            .find(|(a, _)| *a == Action::Back)
+            .expect("bottom dock offers Back");
+        app.touch(Touch::Down(0, back_xy.0, back_xy.1), &f, 2500);
+        app.touch(Touch::Up(0), &f, 2500);
+        assert_eq!(app.screen(), Screen::Choose(Place::Storage));
+        assert_eq!(app.state.install, Install::Idle);
+    }
+
+    #[test]
+    fn auto_scroll_pauses_on_small_upward_drag_active_drag_and_preserves_evicted_viewport() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.begin_install(Install::Scripting { stage: None, running: true }, Source::Computer, None);
+        app.open(Screen::Installing);
+        for k in 0..80 {
+            app.install(Event::Print(format!("line {k}")), 100 + k);
+            app.frame(&f, &i);
+        }
+        assert!(app.install_follow_output);
+        let at_bottom = app.top().1;
+        assert!((at_bottom - app.max_scroll()).abs() < 1.0);
+
+        // Even a small upward drag (<48 dp) immediately pauses auto-follow.
+        app.drag_by(-15.0);
+        assert!(!app.install_follow_output, "small upward drag pauses auto-follow immediately");
+        let paused = app.top().1;
+        app.install(Event::Print("new line after small upward drag".into()), 300);
+        app.frame(&f, &i);
+        assert!((app.top().1 - paused).abs() < 1.0, "new output does not pull user back to bottom");
+
+        // Active Drag::Scroll prevents snapping while finger is still on glass.
+        app.drag_by(app.max_scroll() - app.top().1);
+        assert!(app.install_follow_output);
+        app.drag = Drag::Scroll { last: 500.0 };
+        let held_scroll = app.top().1;
+        app.install(Event::Print("line while finger holds scroll".into()), 400);
+        app.frame(&f, &i);
+        assert!((app.top().1 - held_scroll).abs() < 1.0, "does not snap while finger is dragging");
+        app.drag = Drag::Idle;
+
+        // Eviction past SCRIPT_LINES while paused shifts scroll offset by evicted row height.
+        app.drag_by(-400.0);
+        assert!(!app.install_follow_output);
+        for k in 80..SCRIPT_LINES {
+            app.install(Event::Print(format!("fill {k}")), 500 + k as u64);
+        }
+        app.frame(&f, &i);
+        let before = app.top().1;
+        let first_h = {
+            let rows = app.frame(&f, &i).rows.as_ref().unwrap();
+            rows.edges[1] - rows.edges[0]
+        };
+        app.install(Event::Print("evicts line 0".into()), 2000);
+        assert!((app.top().1 - (before - first_h).max(0.0)).abs() < 0.5, "scroll shifts by evicted row height");
+    }
+
+    #[test]
+    fn finished_dock_handles_short_overscroll_system_installed_asked_and_empty_failure() {
+        let (f, i) = (fonts(), info());
+        // Short finished install has zero blank overscroll padding.
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.begin_install(
+            Install::Finished { outcome: Outcome::Flashed { partition: "boot".into(), slots: vec![Slot::A] }, damage: None },
+            Source::File(Place::Storage),
+            Some("boot.img".into()),
+        );
+        app.open(Screen::Installing);
+        let fr = app.frame(&f, &i);
+        assert!(fr.dock.is_some());
+        assert_eq!(app.max_scroll(), 0.0, "short finished install has no blank overscroll");
+
+        // SystemInstalled offers Dual boot (Screen::Systems) in the dock.
+        app.state.install = Install::Finished { outcome: Outcome::SystemInstalled { name: "LineageOS".into() }, damage: None };
+        app.refresh();
+        let dock = app.frame(&f, &i).dock.as_ref().unwrap();
+        assert!(dock.hits.iter().any(|h| h.action == Action::Open(Screen::Systems)));
+        assert!(dock.hits.iter().all(|h| h.action != Action::RebootTo(Target::System)));
+
+        // Source::Asked success omits Back (auto-rebooting); failure offers Open(Screen::Install) and resets Idle.
+        app.state.source = Source::Asked { security: false };
+        app.state.install = Install::Finished { outcome: Outcome::Installed { slot: Slot::B, wipe: false }, damage: None };
+        app.refresh();
+        let dock = app.frame(&f, &i).dock.as_ref().unwrap();
+        assert!(dock.hits.iter().all(|h| h.action != Action::Back && h.action != Action::Open(Screen::Install)));
+
+        app.state.install = Install::Finished { outcome: Outcome::Failed(skyward_install::Failure::Error("corrupt".into())), damage: None };
+        app.state.script_output.clear();
+        app.refresh();
+        crate::canvas::watch_texts();
+        let dock = app.frame(&f, &i).dock.as_ref().unwrap();
+        assert!(dock.hits.iter().any(|h| h.action == Action::Open(Screen::Install)));
+        let drawn: String = crate::canvas::take_watched().drawn.iter().map(|d| d.text.as_str()).collect();
+        assert!(!drawn.contains("输出日志") && !drawn.contains("output log"), "empty log failure does not point at log: {drawn}");
+        app.act(Action::Open(Screen::Install), 3000);
+        assert_eq!(app.screen(), Screen::Install);
+        assert_eq!(app.state.install, Install::Idle, "leaving Asked failure resets Install::Idle");
+
+        // Explicit auto_ksu_failed flag marks failure even without keywords in note, and resets on next install.
+        app.begin_install(
+            Install::Finished { outcome: Outcome::Installed { slot: Slot::B, wipe: false }, damage: None },
+            Source::File(Place::Storage),
+            Some("ota.zip".into()),
+        );
+        app.open(Screen::Installing);
+        app.state.auto_ksu_note = Some("boot_b status".into());
+        app.state.auto_ksu_failed = true;
+        app.refresh();
+        crate::canvas::watch_texts();
+        let _ = app.frame(&f, &i);
+        let drawn: String = crate::canvas::take_watched().drawn.iter().map(|d| d.text.as_str()).collect();
+        assert!(drawn.contains("✕ boot_b status"), "auto_ksu_failed prefixes failure mark: {drawn}");
+
+        app.begin_install(Install::Starting, Source::Computer, None);
+        assert_eq!(app.state.auto_ksu_note, None);
+        assert!(!app.state.auto_ksu_failed, "begin_install clears auto_ksu_failed");
     }
 }

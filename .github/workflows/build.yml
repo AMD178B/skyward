@@ -76,9 +76,12 @@ jobs:
           --target-dir target/system-init
       - name: Build the packer
         run: cargo build --locked --release -p skyward-pack
+      - name: Build pinned NTFS fallback for Marble
+        run: bash scripts/build_ntfs3g_android.sh --out "$PWD/target/ntfs-3g"
       - name: Gather them
         run: |
           mkdir tools
+          cp target/ntfs-3g tools/
           cp target/aarch64-linux-android/release/skyward target/release/skyward-pack tools/
           cp target/system-init/aarch64-linux-android/release/{system-init,skyward-tools} tools/
       - uses: actions/upload-artifact@v7

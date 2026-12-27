@@ -1,3 +1,4 @@
+use crate::wake::{self, ScreenOffTouch, TapWakeMachine};
 use anyhow::{anyhow, Context, Result};
 use evdev::raw_stream::RawDevice;
 use evdev::{AbsoluteAxisCode, EventSummary, InputEvent, KeyCode, PropType, SynchronizationCode};
@@ -37,7 +38,14 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-const KEYS: [KeyCode; 5] = [KeyCode::KEY_WAKEUP, KeyCode::KEY_POWER, KeyCode::KEY_VOLUMEUP, KeyCode::KEY_VOLUMEDOWN, KeyCode::KEY_BACK];
+const KEYS: [KeyCode; 6] = [
+    KeyCode::KEY_WAKEUP,
+    KeyCode(wake::KEY_GOTO_CODE),
+    KeyCode::KEY_POWER,
+    KeyCode::KEY_VOLUMEUP,
+    KeyCode::KEY_VOLUMEDOWN,
+    KeyCode::KEY_BACK,
+];
 
 fn key_of(code: KeyCode) -> Option<Key> {
     match code {
@@ -54,10 +62,7 @@ fn gone(e: &io::Error) -> bool {
     e.raw_os_error() == Some(libc::ENODEV)
 }
 
-/// Each slot's value of a multitouch axis. The kernel keeps multitouch
-/// values per slot, apart from the axis state the ABS queries return, and
-/// hands them out through EVIOCGMTSLOTS: the axis code, then one value per
-/// slot.
+/// Each slot's value of a multitouch axis.
 fn slot_values(dev: &RawDevice, axis: AbsoluteAxisCode, slots: usize) -> io::Result<Vec<i32>> {
     let mut buf = vec![0i32; 1 + slots];
     buf[0] = i32::from(axis.0);
@@ -77,6 +82,8 @@ struct Panel {
     x_range: (i32, i32),
     y_range: (i32, i32),
     slots: Slots,
+    /// Whether the most recently selected `ABS_MT_SLOT` is within range.
+    slot_valid: bool,
     /// The kernel dropped events that were not read in time; what arrives
     /// up to the next report is incomplete.
     dropped: bool,
@@ -91,14 +98,12 @@ impl Panel {
             match axis {
                 AbsoluteAxisCode::ABS_MT_POSITION_X => x_range = Some((info.minimum(), info.maximum())),
                 AbsoluteAxisCode::ABS_MT_POSITION_Y => y_range = Some((info.minimum(), info.maximum())),
-                AbsoluteAxisCode::ABS_MT_SLOT => slots = info.maximum() as usize + 1,
+                AbsoluteAxisCode::ABS_MT_SLOT => slots = info.maximum().clamp(0, 63) as usize + 1,
                 _ => {}
             }
         }
         let x_range = x_range.ok_or_else(|| anyhow!("touch panel reports no X range"))?;
         let y_range = y_range.ok_or_else(|| anyhow!("touch panel reports no Y range"))?;
-        // Stamp events with the clock the UI keeps time by: how fast a
-        // finger moved when it lifted is measured from these stamps.
         // EVIOCSCLOCKID: _IOW('E', 0xa0, int)
         let request = (1u32 << 30) | (4u32 << 16) | (u32::from(b'E') << 8) | 0xa0;
         let clock: libc::c_int = libc::CLOCK_MONOTONIC;
@@ -106,10 +111,7 @@ impl Panel {
             return Err(io::Error::last_os_error()).context("stamp touch events with the monotonic clock");
         }
         set_nonblocking(dev.as_raw_fd()).context("make touch non-blocking")?;
-        let mut panel = Panel { dev, path, x_range, y_range, slots: Slots::new(slots), dropped: false };
-        // The kernel drops a position equal to the one a slot already holds,
-        // so a touch landing where the last one lifted carries no position;
-        // start from what the panel holds now.
+        let mut panel = Panel { dev, path, x_range, y_range, slots: Slots::new(slots), slot_valid: true, dropped: false };
         panel.resync().context("read the touch state")?;
         eprintln!("touch {:?}: x {:?} y {:?}, {slots} slots, slot 0 at {:?}", panel.dev.name().unwrap_or("?"), x_range, y_range, panel.slots.at(0));
         Ok(panel)
@@ -118,15 +120,17 @@ impl Panel {
     /// Read the current slot and every slot's finger back from the panel.
     fn resync(&mut self) -> io::Result<()> {
         let count = self.slots.count();
-        let current = self.dev.get_abs_state()?[usize::from(AbsoluteAxisCode::ABS_MT_SLOT.0)].value as usize;
+        let raw_current = self.dev.get_abs_state()?[usize::from(AbsoluteAxisCode::ABS_MT_SLOT.0)].value;
+        let current = usize::try_from(raw_current).ok().filter(|&s| s < count).unwrap_or(0);
         let contacts = slot_values(&self.dev, AbsoluteAxisCode::ABS_MT_TRACKING_ID, count)?;
         let xs = slot_values(&self.dev, AbsoluteAxisCode::ABS_MT_POSITION_X, count)?;
         let ys = slot_values(&self.dev, AbsoluteAxisCode::ABS_MT_POSITION_Y, count)?;
         self.slots.restore(current, &contacts, &xs, &ys);
+        self.slot_valid = true;
         Ok(())
     }
 
-    fn read(&mut self, w: f32, h: f32, out: &mut Vec<Event>) -> io::Result<()> {
+    fn read(&mut self, w: f32, h: f32, display_on: bool, wake_machine: &mut TapWakeMachine, out: &mut Vec<Event>) -> io::Result<()> {
         let events: Vec<InputEvent> = match self.dev.fetch_events() {
             Ok(events) => events.collect(),
             Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
@@ -134,7 +138,15 @@ impl Panel {
         };
         for e in events {
             match e.destructure() {
-                // Skip to the next report and read the state back there.
+                // Never drop touchscreen gesture wake keys (`KEY_GOTO`, `KEY_WAKEUP`)
+                // on SYN_DROPPED, but require DT2W to be enabled so disabling
+                // DT2W suppresses touch-driver wake keys too.
+                EventSummary::Key(_, code, value) if !display_on && wake_machine.double_tap && wake_machine.on_gesture_key(code.0, value) => out.push(Event::Wake),
+                EventSummary::Key(_, code, value @ (0 | 1)) if key_of(code).is_some() => {
+                    if let Some(k) = key_of(code) {
+                        out.push(Event::Key(k, value == 1));
+                    }
+                }
                 EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _) => self.dropped = true,
                 EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _) => {
                     if std::mem::take(&mut self.dropped) {
@@ -145,11 +157,33 @@ impl Panel {
                     let span = |r: (i32, i32)| (r.1 - r.0).max(1) as f32;
                     let (x_range, y_range) = (self.x_range, self.y_range);
                     let place = |x: i32, y: i32| ((x - x_range.0) as f32 / span(x_range) * w, (y - y_range.0) as f32 / span(y_range) * h);
-                    out.extend(self.slots.report(place).into_iter().map(|touch| Event::Touch(touch, at)));
+                    for touch in self.slots.report(place) {
+                        if display_on {
+                            out.push(Event::Touch(touch, at));
+                        } else {
+                            let (finger, sample) = match touch {
+                                Touch::Down(f, x, y) => (f, ScreenOffTouch::Down(x, y)),
+                                Touch::Move(f, x, y) => (f, ScreenOffTouch::Move(x, y)),
+                                Touch::Up(f) => (f, ScreenOffTouch::Up),
+                            };
+                            if wake_machine.on_screen_off_touch(finger, sample, at) {
+                                out.push(Event::Wake);
+                            }
+                        }
+                    }
                 }
                 _ if self.dropped => {}
-                EventSummary::Key(_,KeyCode::KEY_WAKEUP,1) => out.push(Event::Wake),
-                EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_SLOT, v) => self.slots.select(v as usize),
+                EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_SLOT, v) => {
+                    if let Ok(slot) = usize::try_from(v)
+                        && slot < self.slots.count()
+                    {
+                        self.slots.select(slot);
+                        self.slot_valid = true;
+                    } else {
+                        self.slot_valid = false;
+                    }
+                }
+                _ if !self.slot_valid => {}
                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_TRACKING_ID, v) => self.slots.contact(v),
                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_POSITION_X, v) => self.slots.x(v),
                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_POSITION_Y, v) => self.slots.y(v),
@@ -160,19 +194,15 @@ impl Panel {
     }
 }
 
-/// The touchscreen and the hardware buttons. /dev/input is watched, so a
-/// device that shows up later, such as a touch panel whose driver module
-/// loads after the UI starts, is picked up when it appears.
+/// The touchscreen and the hardware buttons.
 pub struct Inputs {
     watch: OwnedFd,
-    /// The watch and every device taken in: a touch or a key press keeps
-    /// the phone awake until it is read.
     wakeful: Wakeful,
     panel: Option<Panel>,
     buttons: Vec<(PathBuf, RawDevice)>,
     seen: HashSet<PathBuf>,
-    /// What the touchscreen is told each time its panel is taken in.
     touch_writes: Vec<Write>,
+    wake_machine: TapWakeMachine,
     w: f32,
     h: f32,
 }
@@ -184,19 +214,11 @@ impl Inputs {
             return Err(io::Error::last_os_error()).context("create inotify instance");
         }
         let watch = unsafe { OwnedFd::from_raw_fd(fd) };
-        // The directory has to be there before it can be watched, and a
-        // recovery's ueventd makes it only when it first sees a device of
-        // that subsystem — which it cannot, for a touchscreen whose driver
-        // the recovery loads itself. Make it, so that the watch outlives the
-        // driver's own probe: the node appears under a directory already
-        // being watched, and the touchscreen is taken in the moment it does.
         let at = Path::new("/dev/input");
         if !at.is_dir() {
             std::fs::create_dir_all(at).with_context(|| format!("make {}", at.display()))?;
         }
         let dir = CString::new("/dev/input")?;
-        // IN_ATTRIB too: ueventd sets a node's owner and mode right after
-        // creating it, and the node may only open once that is done.
         if unsafe { libc::inotify_add_watch(fd, dir.as_ptr(), libc::IN_CREATE | libc::IN_ATTRIB) } < 0 {
             return Err(io::Error::last_os_error()).context("watch /dev/input");
         }
@@ -209,6 +231,7 @@ impl Inputs {
             buttons: Vec::new(),
             seen: HashSet::new(),
             touch_writes,
+            wake_machine: TapWakeMachine::new(true),
             w: w as f32,
             h: h as f32,
         };
@@ -219,10 +242,6 @@ impl Inputs {
         Ok(inputs)
     }
 
-    /// Take in the devices under /dev/input not seen before: the first
-    /// direct multitouch device as the panel, and every device with a
-    /// power, volume or back key as buttons. A panel taken in is told what
-    /// the device description writes to the touchscreen.
     fn scan(&mut self) -> Result<()> {
         for (path, dev) in evdev::raw_stream::enumerate() {
             if !self.seen.insert(path.clone()) {
@@ -235,37 +254,55 @@ impl Inputs {
             let keys = dev.supported_keys().is_some_and(|k| KEYS.iter().any(|c| k.contains(*c)));
             eprintln!("input {}: {:?} direct={direct} multitouch={mt} keys={keys}", path.display(), dev.name().unwrap_or("?"));
             if direct && mt && self.panel.is_none() {
-                self.wakeful.add(dev.as_raw_fd())?;
-                self.panel = Some(Panel::new(path, dev)?);
-                // What the device description tells the touchscreen is a
-                // refinement of how it reports, not what makes it report: a
-                // driver that has no such file still sends its touches. Say
-                // so and keep the panel, rather than losing touch entirely
-                // over a setting it does not offer.
-                for w in &self.touch_writes {
-                    match fs::write(&w.path, &w.value) {
-                        Ok(()) => skyward_sys::kmsg(&format!("wrote {} to {} for the touchscreen", w.value, w.path))?,
-                        Err(e) => skyward_sys::kmsg(&format!("{} was not written to {}: {e}", w.value, w.path))?,
+                match Panel::new(path.clone(), dev) {
+                    Ok(panel) => {
+                        if let Err(e) = self.wakeful.add(panel.dev.as_raw_fd()) {
+                            let _ = skyward_sys::kmsg(&format!("watch touch panel {}: {e:#}", path.display()));
+                            continue;
+                        }
+                        self.panel = Some(panel);
+                        for w in &self.touch_writes {
+                            match fs::write(&w.path, &w.value) {
+                                Ok(()) => {
+                                    let _ = skyward_sys::kmsg(&format!("wrote {} to {} for the touchscreen", w.value, w.path));
+                                }
+                                Err(e) => {
+                                    let _ = skyward_sys::kmsg(&format!("{} was not written to {}: {e}", w.value, w.path));
+                                }
+                            }
+                        }
+                        wake::configure_xiaomi_touch(self.wake_machine.double_tap);
+                    }
+                    Err(e) => {
+                        let _ = skyward_sys::kmsg(&format!("skipping touch device {}: {e:#}", path.display()));
                     }
                 }
             } else if keys {
-                set_nonblocking(dev.as_raw_fd()).context("make buttons non-blocking")?;
-                self.wakeful.add(dev.as_raw_fd())?;
+                if let Err(e) = set_nonblocking(dev.as_raw_fd()) {
+                    let _ = skyward_sys::kmsg(&format!("make buttons {} non-blocking: {e}", path.display()));
+                    continue;
+                }
+                if let Err(e) = self.wakeful.add(dev.as_raw_fd()) {
+                    let _ = skyward_sys::kmsg(&format!("watch buttons {}: {e:#}", path.display()));
+                    continue;
+                }
                 self.buttons.push((path, dev));
             }
         }
         Ok(())
     }
 
-    /// Empty the watch's queue; true when /dev/input changed.
     fn changed(&self) -> Result<bool> {
         let mut buf = [0u8; 4096];
         let mut any = false;
         loop {
             let n = unsafe { libc::read(self.watch.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n >= 0 {
+            if n > 0 {
                 any = true;
                 continue;
+            }
+            if n == 0 {
+                return Ok(any);
             }
             let err = io::Error::last_os_error();
             match err.kind() {
@@ -276,28 +313,37 @@ impl Inputs {
         }
     }
 
-    /// Whether a touch panel has come up.
     pub fn has_panel(&self) -> bool {
         self.panel.is_some()
     }
 
-    /// Readable while a device has something queued, or /dev/input changed.
     pub fn fd(&self) -> RawFd {
         self.wakeful.fd()
     }
 
-    /// Everything the devices have queued, as touches and key presses.
+    pub fn set_wake_gestures(&mut self, double_tap: bool) {
+        self.wake_machine.set_double_tap(double_tap);
+        wake::configure_xiaomi_touch(double_tap);
+    }
+
+    #[allow(dead_code)]
     pub fn read(&mut self) -> Result<Vec<Event>> {
+        self.read_with_display(true)
+    }
+
+    pub fn read_with_display(&mut self, display_on: bool) -> Result<Vec<Event>> {
+        if display_on {
+            self.wake_machine.reset();
+        }
         if self.changed()? {
             self.scan()?;
         }
         let mut out = Vec::new();
         if let Some(panel) = &mut self.panel {
-            match panel.read(self.w, self.h, &mut out) {
+            match panel.read(self.w, self.h, display_on, &mut self.wake_machine, &mut out) {
                 Ok(()) => {}
                 Err(e) if gone(&e) => {
                     eprintln!("input {}: removed", panel.path.display());
-                    // The fingers it followed lift with it.
                     let at = monotonic_ms();
                     out.extend(panel.slots.lift_all().into_iter().map(|touch| Event::Touch(touch, at)));
                     self.seen.remove(&panel.path);
@@ -310,10 +356,11 @@ impl Inputs {
         for (i, (path, b)) in self.buttons.iter_mut().enumerate() {
             match b.fetch_events() {
                 Ok(events) => {
-                    // The kernel's own repeats of a key held are left out;
-                    // the UI times its own.
                     for e in events {
-                        if matches!(e.destructure(),EventSummary::Key(_,KeyCode::KEY_WAKEUP,1)) {
+                        if let EventSummary::Key(_, code, value) = e.destructure()
+                            && ((!display_on && self.wake_machine.on_gesture_key(code.0, value))
+                                || (code == KeyCode::KEY_WAKEUP && value == 1))
+                        {
                             out.push(Event::Wake);
                             continue;
                         }

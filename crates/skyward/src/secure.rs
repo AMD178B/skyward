@@ -108,9 +108,16 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
             .with_context(|| format!("point {} at {}", loader.display(), from.display()))?;
     }
     let driver = Path::new(HARDWARE_DRIVER);
-    if !driver.exists() {
-        std::os::unix::fs::symlink(HARDWARE_DRIVER_NODE, driver)
-            .with_context(|| format!("point {HARDWARE_DRIVER} at {HARDWARE_DRIVER_NODE}"))?;
+    if fs::read_link(driver).ok().as_deref() != Some(Path::new(HARDWARE_DRIVER_NODE)) {
+        if let Ok(meta) = driver.symlink_metadata()
+            && meta.file_type().is_symlink()
+        {
+            fs::remove_file(driver).with_context(|| format!("remove stale {HARDWARE_DRIVER} symlink"))?;
+        }
+        if driver.symlink_metadata().is_err() {
+            std::os::unix::fs::symlink(HARDWARE_DRIVER_NODE, driver)
+                .with_context(|| format!("point {HARDWARE_DRIVER} at {HARDWARE_DRIVER_NODE}"))?;
+        }
     }
     // The system's own init opens the driver to every program, as it does
     // /dev/binder; a recovery's, which uses none of it, leaves it root's
@@ -211,16 +218,21 @@ fn bundle(name: &str) -> Result<Option<PathBuf>> {
     let mounted = if let Some(fs) = fs {
         let (filesystem, options) = fs.mount_args();
         let options = options.iter().map(|&option| option.into()).collect::<Vec<_>>();
-        skyward_block::mount::mount(&device, &at, filesystem, &options)
+        skyward_block::mount::mount(device.path(), &at, filesystem, &options)
     } else {
-        skyward_block::mount::mount_ro(&device, &at).map(|_| ())
+        skyward_block::mount::mount_ro(device.path(), &at).map(|_| ())
     };
     if let Err(error) = mounted {
-        if let Err(cleanup) = skyward_block::loopdev::detach(&device) {
-            let _ = skyward_sys::kmsg(&format!("detach failed APEX loop {}: {cleanup:#}", device.display()));
+        let path = device.path().to_path_buf();
+        if let Err(cleanup) = device.detach() {
+            let _ = skyward_sys::kmsg(&format!("detach failed APEX loop {}: {cleanup:#}", path.display()));
         }
         return Err(error).with_context(|| format!("mount installed APEX {}", file.display()));
     }
+    // Mount succeeded and now holds its own kernel reference to the loop
+    // device; dropping the handle closes our fd so LO_FLAGS_AUTOCLEAR detaches
+    // the device automatically when the APEX is later unmounted.
+    drop(device);
     skyward_sys::kmsg(&format!("mounted {} read-only at {}", file.display(), at.display()))?;
     Ok(Some(at))
 }

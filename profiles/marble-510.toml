@@ -29,21 +29,8 @@ partition = "modem"
 [partitions]
 mounted = ["persist"]
 
-# The security services a recovery needs to decrypt the data partition.
-# Without them the binder call to keymint gets no answer and the data
-# partition stays closed. They run as the system user, as init runs them,
-# and the libraries are where the vendor build keeps them.
-[[services]]
-path = "/vendor/bin/hw/android.hardware.security.keymint-service-qti"
-libraries = ["/vendor/lib64", "/system/lib64"]
-ready_service = "android.hardware.security.keymint.IKeyMintDevice/default"
-user = "system"
-
-[[services]]
-path = "/vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti"
-libraries = ["/vendor/lib64", "/system/lib64"]
-ready_hardware_service = "android.hardware.gatekeeper@1.0::IGatekeeper/default"
-user = "system"
+# Discover KeyMint and Gatekeeper from this slot's vendor init scripts.
+# Do not start duplicate hard-coded providers alongside the discovered ones.
 
 # WLAN: Qualcomm's QCA6490 on PCIe, driven by qca_cld3_qca6490 over cnss2.
 # Once fs_ready is written cnss2 powers the chip and loads its firmware

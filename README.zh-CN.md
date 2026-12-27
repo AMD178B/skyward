@@ -2,6 +2,8 @@
 
 # Skyward 0.6.1 · Marble
 
+[OTA4 更新与验证范围](docs/marble-ota4.md) · [AMD178B/skyward Releases](https://github.com/AMD178B/skyward/releases/latest)
+
 [English](README.md) | 简体中文
 
 **Redmi Note 12 Turbo / POCO F5** · 设备维护者 **AMD178B** · 基于 [kirklin/skyward v0.6.1](https://github.com/kirklin/skyward/tree/v0.6.1)
